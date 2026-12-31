@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+        env:
+          CARGO_TERM_COLOR: always
+      - run: cargo clippy --all-targets -- -D warnings
+        env:
+          CARGO_TERM_COLOR: always
+      - run: cargo test
+        env:
+          CARGO_TERM_COLOR: always
+      - run: cargo build --release
+        env:
+          CARGO_TERM_COLOR: always
+      - uses: actions/upload-artifact@v5
+        with:
+          name: studioleash-windows
+          path: target/release/studioleash.exe
+          if-no-files-found: error
