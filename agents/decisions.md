@@ -91,3 +91,8 @@ Append only. Each entry: date or phase, decision, why. Include failures.
     current http crate, not a Result. Compile error, fixed.
   - The `source` field name on a thiserror enum is special and must
     implement `Error`. Renamed to `detail`.
+
+- CI verified on Windows: first push run 53057577169 passed every step
+  (fmt, clippy, tests, release build, artifact upload of
+  studioleash.exe) in about six minutes cold, inside the 15 minute
+  budget. The lean dependency set was the right call.
