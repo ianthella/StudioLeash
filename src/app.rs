@@ -1402,11 +1402,17 @@ mod tests {
 
     /// A detail view with far more lines than the popup can show.
     fn long_record() -> CallRecord {
-        let mut arguments: Vec<String> = vec!["{".to_owned(), "  \"code\":".to_owned()];
+        let mut arguments: Vec<DetailLine> = vec![
+            DetailLine::plain("{"),
+            DetailLine::plain("  \"code\":"),
+        ];
         for index in 0..80 {
-            arguments.push(format!("    local v{index} = {index}"));
+            arguments.push(DetailLine {
+                text: format!("    local v{index} = {index}"),
+                luau: true,
+            });
         }
-        arguments.push("}".to_owned());
+        arguments.push(DetailLine::plain("}"));
         CallRecord {
             summary: "execute_luau".to_owned(),
             tool: "execute_luau".to_owned(),
@@ -1781,9 +1787,9 @@ mod tests {
             summary: "execute_luau".to_owned(),
             tool: "execute_luau".to_owned(),
             arguments: vec![
-                "{".to_owned(),
-                "  \"code\": \"print(1)\"".to_owned(),
-                "}".to_owned(),
+                DetailLine::plain("{"),
+                DetailLine::plain("  \"code\": \"print(1)\""),
+                DetailLine::plain("}"),
             ],
             result: vec!["1".to_owned()],
             is_error: false,

@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use crate::approval::{
     self, ApprovalHandle, ApprovalOutcome, ApprovalWaitGuard, AskOutcome, ASK_TIMEOUT_CAP,
 };
-use crate::log_view::{arguments_lines, cap_result_lines, response_lines, CallRecord};
+use crate::log_view::{arguments_detail_lines, cap_result_lines, response_lines, CallRecord};
 use crate::markup;
 use crate::permissions::{Rule, RuleStore};
 use crate::studio::{UpstreamClient, ENABLE_HINT};
@@ -173,7 +173,7 @@ impl Bridge {
         let arguments = request
             .arguments
             .as_ref()
-            .map(arguments_lines)
+            .map(arguments_detail_lines)
             .unwrap_or_default();
         CallRecord {
             summary: markup::sanitize(&summary),

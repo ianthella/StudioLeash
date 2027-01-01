@@ -31,8 +31,10 @@ pub struct CallRecord {
     pub summary: String,
     /// Tool name as StudioLeash received it, terminal-safe.
     pub tool: String,
-    /// Arguments pretty printed, already sanitized, one line each.
-    pub arguments: Vec<String>,
+    /// Arguments pretty printed, already sanitized, one line each. A
+    /// line carries its Luau marking, so the detail view can lex a whole
+    /// argument value as one block instead of one line at a time.
+    pub arguments: Vec<DetailLine>,
     /// Result text, already sanitized, one line each. Empty when the
     /// call was refused or has no text result.
     pub result: Vec<String>,
@@ -310,7 +312,7 @@ pub struct DetailLine {
 }
 
 impl DetailLine {
-    fn plain(text: impl Into<String>) -> Self {
+    pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             luau: false,
@@ -459,10 +461,15 @@ impl DetailView {
         if record.arguments.is_empty() {
             lines.push(DetailLine::plain("  (none)"));
         } else {
+            // The Luau marking was decided for the whole argument value
+            // when the record was made. Keep it: the detail view lexes a
+            // run of marked lines as one block, so a long string or
+            // comment that spans lines stays what it really is.
             for line in &record.arguments {
-                let text = format!("  {line}");
-                let luau = markup::looks_like_luau(&text);
-                lines.push(DetailLine { text, luau });
+                lines.push(DetailLine {
+                    text: format!("  {}", line.text),
+                    luau: line.luau,
+                });
             }
         }
         lines.push(DetailLine::plain(""));
@@ -545,14 +552,32 @@ impl DetailView {
         let width = width.max(1) as usize;
         let height = height.max(1) as usize;
         let mut rendered: Vec<Line<'static>> = Vec::new();
-        for line in &self.lines {
-            if line.luau {
-                let highlighted = markup::highlight_luau(&line.text);
-                for piece in highlighted {
+        let mut index = 0;
+        while index < self.lines.len() {
+            if self.lines[index].luau {
+                // A run of Luau lines is one block. Lex the whole run at
+                // once, not one line at a time: a long string or comment
+                // that spans lines keeps its meaning, and a line such as
+                // `--]] print("hi")` that closes a long string and then
+                // runs code is not mistaken for a whole-line comment.
+                let start = index;
+                while index < self.lines.len() && self.lines[index].luau {
+                    index += 1;
+                }
+                let block = self.lines[start..index]
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for piece in markup::highlight_luau(&block) {
                     rendered.extend(row_wrap(piece, width));
                 }
             } else {
-                rendered.extend(row_wrap(Line::from(Span::raw(line.text.clone())), width));
+                rendered.extend(row_wrap(
+                    Line::from(Span::raw(self.lines[index].text.clone())),
+                    width,
+                ));
+                index += 1;
             }
         }
         self.rows = rendered.len();
@@ -742,7 +767,9 @@ mod tests {
         let record = CallRecord {
             summary: "execute_luau".to_owned(),
             tool: "execute_luau".to_owned(),
-            arguments: arguments_lines(json!({"code": "print('hi')"}).as_object().expect("object")),
+            arguments: arguments_detail_lines(
+                json!({"code": "print('hi')"}).as_object().expect("object"),
+            ),
             result: vec!["hi".to_owned()],
             is_error: false,
             not_sent: false,
@@ -832,6 +859,110 @@ mod tests {
         let (text, styled) = styled_text(&mut view);
         assert!(!styled, "expected no styles: {text}");
         assert!(text.contains("\"count\": 3"), "{text}");
+    }
+
+    #[test]
+    fn a_luau_block_is_lexed_as_a_whole_not_line_by_line() {
+        // A long string closes on a line that begins with `--]]`, and
+        // the code after it really runs. Lexing one line at a time would
+        // call the whole line a comment and hide the code.
+        let source = "local s = [[\nhello\n--]] print(\"hi\")";
+        let arguments = json!({ "code": source })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        assert_eq!(
+            lines.iter().filter(|line| line.luau).count(),
+            3,
+            "{lines:#?}"
+        );
+        let mut view = DetailView::for_approval("execute_luau", &lines, "58s", "Allow (A).");
+        let rows = view.body(80, 200);
+        let string = markup::luau_style(markup::LuauKind::String);
+        let comment = markup::luau_style(markup::LuauKind::Comment);
+        let global = markup::luau_style(markup::LuauKind::Global);
+        let closing = rows
+            .iter()
+            .find(|row| {
+                row.spans
+                    .iter()
+                    .any(|span| span.content.contains("--]]"))
+            })
+            .expect("closing row");
+        let closing_span = closing
+            .spans
+            .iter()
+            .find(|span| span.content.contains("--]]"))
+            .expect("closing span");
+        assert_eq!(closing_span.style, string, "{closing:?}");
+        assert!(
+            closing
+                .spans
+                .iter()
+                .any(|span| span.content.contains("print") && span.style == global),
+            "the code after the string close must not be a comment: {closing:?}"
+        );
+        assert!(
+            closing
+                .spans
+                .iter()
+                .any(|span| span.content.contains("\"hi\"") && span.style == string),
+            "the string after the close must be a string: {closing:?}"
+        );
+        assert!(
+            !closing.spans.iter().any(|span| span.style == comment),
+            "no part of the closing line is a comment: {closing:?}"
+        );
+        // The line inside the long string is string styled too.
+        let inside = rows
+            .iter()
+            .find(|row| {
+                row.spans
+                    .iter()
+                    .any(|span| span.content.contains("hello"))
+            })
+            .expect("inside row");
+        assert!(
+            inside.spans.iter().all(|span| span.style == string),
+            "inside the long string: {inside:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_comment_keeps_its_body_commented_on_every_line() {
+        let source = "--[[\nthis is a comment\n]]\nlocal x = 1";
+        let arguments = json!({ "code": source })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        let mut view = DetailView::for_approval("execute_luau", &lines, "58s", "Allow (A).");
+        let rows = view.body(80, 200);
+        let comment = markup::luau_style(markup::LuauKind::Comment);
+        let keyword = markup::luau_style(markup::LuauKind::Keyword);
+        let body = rows
+            .iter()
+            .find(|row| {
+                row.spans
+                    .iter()
+                    .any(|span| span.content.contains("this is a comment"))
+            })
+            .expect("comment body row");
+        assert!(
+            body.spans.iter().all(|span| span.style == comment),
+            "the comment body stays a comment: {body:?}"
+        );
+        let code = rows
+            .iter()
+            .find(|row| row.spans.iter().any(|span| span.content.contains("local")))
+            .expect("code row");
+        assert!(
+            code.spans
+                .iter()
+                .any(|span| span.content == "local" && span.style == keyword),
+            "the code after the comment is code: {code:?}"
+        );
     }
 
     #[test]
