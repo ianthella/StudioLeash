@@ -555,3 +555,14 @@ Append only. Each entry: date or phase, decision, why. Include failures.
 - Raised two tight timings in the integration tests that lost races on
   this two core machine: the registration timeout test and the tool
   timeout test both use two seconds now instead of one.
+
+### CI verified on Windows
+
+- Run 53164678963 on commit 61cd3b5 passed every step on
+  windows-latest: fmt, clippy with `-D warnings`, all 105 unit tests,
+  all 18 integration tests, the release build, and the artifact
+  upload. That includes the permission rule tests, the ask, allow,
+  deny, timeout and kick-cancel integration tests, the corrupt rules
+  file test, the rules persistence test across a restart, and the
+  rejection of invisible and bidirectional characters in a
+  registration name.
