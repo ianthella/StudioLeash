@@ -431,3 +431,17 @@ fn second_instance_is_rejected() {
     let echoed = call(&server, 3, "echo", json!({"text": "still up"}));
     assert_eq!(result_text(&echoed), "still up");
 }
+
+#[test]
+fn tunnel_probe_matches_own_server_only() {
+    use studioleash::tunnel::probe_public_url;
+
+    let server = spawn_server("probe");
+    // Unauthenticated, our server answers /mcp with 401, a Bearer
+    // challenge, and body "Unauthorized". That exact fingerprint
+    // (and nothing else, such as a Cloudflare 5xx page) is "up".
+    let base = format!("http://{}", server.address());
+    assert!(probe_public_url(&base), "own server must count as up");
+    // Nothing listening: transport failure is down.
+    assert!(!probe_public_url("http://127.0.0.1:1"));
+}

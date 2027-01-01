@@ -28,8 +28,10 @@ keys and must not survive phase 3 as a back door.
   hint as a tool-level error; tools/list returns it as a protocol
   error.
 - Hung calls time out after 90 seconds (default), return a clear
-  error, and free the one-call gate. `--tool-timeout-secs` changes
-  the value.
+  error, and free the one-call gate. The error says the call may
+  still be running in Studio and that the agent must check whether
+  it happened before retrying. `--tool-timeout-secs` changes the
+  value.
 - cloudflared management: lookup is explicit command, saved path,
   PATH (absolute entries only, never the current folder), then
   usual install folders; the first candidate passing `--version`
@@ -37,12 +39,20 @@ keys and must not survive phase 3 as a back door.
   the AppData data folder), Locate, or Quit. The tunnel supervisor
   runs the quick tunnel hidden, restarts it when it dies, probes
   the public URL every 30 seconds, never shows or logs the URL,
-  copies a new-URL message to the clipboard on change, and alerts
-  on screen. The HTTP server and token do not restart with the
-  tunnel.
+  copies a new-URL message to the clipboard on a real URL change
+  (not for the first URL), and alerts on screen. A probe counts as
+  up only when our own server answers (401, Bearer challenge,
+  "Unauthorized" body); Cloudflare 5xx pages count as down. Three
+  failed probes in a row restart the tunnel, and every HTTP
+  request here has a timeout (probe 10 seconds). The stored URL is
+  cleared whenever the tunnel is not up, so Copy Invite cannot
+  hand out a dead URL. The HTTP server and token do not restart
+  with the tunnel.
 - One app instance (named mutex on Windows). Windows Job Object
   with kill-on-close wraps the children; failure to create it only
-  warns. Children also use kill-on-drop.
+  warns. Children also use kill-on-drop. The job handle stays open
+  until the process exits: closing it early would terminate this
+  process too, since the process is a job member.
 - Code map: `config.rs` (CLI), `studio.rs` (Studio spawn, enable
   hint), `studio_supervisor.rs` (keep Studio connected, retry),
   `bridge.rs` (downstream handler, gate, timeout), `auth.rs`
@@ -62,10 +72,11 @@ cargo test
 cargo build --release
 ```
 
-Local results for this phase: 29 unit tests pass; 5 integration
+Local results for this phase: 33 unit tests pass; 6 integration
 tests cover passthrough, overlap rejection, Studio-down retry,
-hung-call timeout, and duplicate instance rejection against the
-fake server. CI status is recorded in `agents/phases/02.md`.
+hung-call timeout, duplicate instance rejection, and the tunnel
+probe fingerprint against the fake server. CI status is recorded
+in `agents/phases/02.md`.
 Local sandbox builds are very slow (about 36 minutes for the unit
 test binary); CI is the full-build authority.
 
@@ -123,7 +134,8 @@ Everything needing real Studio, a real tunnel, or Windows itself:
 - A real Cloudflare quick tunnel: URL parse from real cloudflared
   output, header forwarding, public reach, tunnel behaviour on
   slow and hung tool calls, and the 30 second probe against a real
-  public URL (any HTTP answer counts as up).
+  public URL (only our own server's 401 fingerprint counts as up,
+  three failures in a row restart).
 - cloudflared Install on Windows: GitHub release lookup, download
   into AppData, `--version` verify, saved path reuse on next run.
 - Windows-only code paths compiled for CI but not exercised
@@ -136,6 +148,16 @@ Everything needing real Studio, a real tunnel, or Windows itself:
 - Clipboard contents on a real desktop (CI is headless): tunnel
   new-URL message and Copy Invite text.
 - Downstream protocol 2026-07-28 clients (tested: 2025-11-25).
+
+## Phase 4 warning
+
+Ask wait (60s default) plus the 90s call limit exceeds
+Cloudflare's roughly 100s request limit. Phase 4 must budget the
+two together (for example the approval countdown ends early
+enough to leave room for the call, or the effective call limit
+through the tunnel is lower), or approved slow calls will be cut
+by the tunnel at about 100s with the outcome unknown to the
+agent. See the timeout wording in `bridge.rs`.
 
 ## Next step
 

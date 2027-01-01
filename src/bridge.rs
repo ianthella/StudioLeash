@@ -28,10 +28,15 @@ fn studio_down_message() -> String {
 }
 
 fn timeout_message(tool_timeout: Duration) -> String {
+    // Timing out only stops us waiting. Studio may still run the
+    // call to completion, so never claim it did not happen: tell
+    // the agent to check the result in Studio before retrying.
     format!(
-        "Studio did not answer within {} seconds. The call was not completed. \
-         If Studio is still open, try again. If Studio closed, reopen it, turn on \
-         Enable Studio as MCP server, then press Retry in StudioLeash.",
+        "Studio did not answer within {} seconds. The call may still be \
+         running in Studio, so it may already take effect or may still \
+         take effect. Check in Studio whether it happened before \
+         retrying. If Studio closed, reopen it, turn on Enable Studio \
+         as MCP server, then press Retry in StudioLeash.",
         tool_timeout.as_secs()
     )
 }
@@ -182,5 +187,20 @@ mod tests {
             assert!(!message.to_lowercase().contains("restart"), "{message}");
         }
         assert!(timeout.contains("90 seconds"), "{timeout}");
+        // A timed-out call is not known to be unfinished. Studio may
+        // still run it, so the message must say so and must tell the
+        // agent to check before retrying, never that the call was
+        // not completed.
+        assert!(
+            timeout.contains("may still be running in Studio"),
+            "{timeout}"
+        );
+        assert!(timeout.contains("Check in Studio"), "{timeout}");
+        assert!(timeout.contains("before retrying"), "{timeout}");
+        assert!(!timeout.contains("was not completed"), "{timeout}");
+        assert!(
+            !short_timeout.contains("was not completed"),
+            "{short_timeout}"
+        );
     }
 }

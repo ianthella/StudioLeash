@@ -234,16 +234,108 @@ pub fn resolve_cloudflared(
     ))
 }
 
-/// True when the public URL answers HTTP at all. Our own server
-/// answers 401 or 404 at the root, so any HTTP status means the
-/// tunnel path works. Only a transport failure means it does not.
-pub fn probe_public_url(url: &str) -> bool {
-    ensure_tls_provider();
-    match ureq::get(url).header("User-Agent", "StudioLeash").call() {
-        Ok(_) => true,
-        Err(ureq::Error::StatusCode(_)) => true,
-        Err(_) => false,
+/// Consecutive failed probes needed before the tunnel restarts. One
+/// slow or lost answer must not restart the tunnel and change the
+/// public URL.
+pub const PROBE_FAILURES_TO_RESTART: u32 = 3;
+
+/// Budget for one probe request, well inside the 30 second probe
+/// interval, so a hung connection cannot stall the supervisor.
+pub const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Tracks consecutive failed public URL probes. Any success resets
+/// the count. `record` returns true only when the failure threshold
+/// is reached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeTracker {
+    consecutive_failures: u32,
+}
+
+impl ProbeTracker {
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    pub fn failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    pub fn record(&mut self, reachable: bool) -> bool {
+        if reachable {
+            self.reset();
+            return false;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.consecutive_failures >= PROBE_FAILURES_TO_RESTART
+    }
+}
+
+/// Move a status to a not-up phase and clear the stored URL, so a
+/// dead URL can never be handed out (for example by Copy Invite).
+fn mark_tunnel_not_up(status: &mut TunnelStatus, phase: TunnelPhase, detail: String) {
+    status.phase = phase;
+    status.url = None;
+    status.detail = detail;
+}
+
+/// A real URL change needs a previous URL. The first URL a tunnel
+/// gets is not a change and must not copy a "URL changed" message.
+fn is_real_url_change(previous: Option<&str>, current: &str) -> bool {
+    matches!(previous, Some(prev) if prev != current)
+}
+
+/// Build an agent with a global timeout, so no HTTP request in this
+/// module can hang forever. The download passes a long budget; the
+/// probe passes a short one.
+fn http_agent(global_timeout: Duration, status_as_error: bool) -> ureq::Agent {
+    ensure_tls_provider();
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(global_timeout))
+            .http_status_as_error(status_as_error)
+            .build(),
+    )
+}
+
+/// True only for our own server's unauthenticated response: 401,
+/// a Bearer challenge, and the exact "Unauthorized" body from
+/// `auth::require_bearer`. Cloudflare error pages for a dead
+/// tunnel (502, 530, and friends) never match, nor does any other
+/// HTTP answer.
+fn response_is_ours(status: u16, www_authenticate: Option<&str>, body: &str) -> bool {
+    status == 401
+        && www_authenticate
+            .map(|value| value.trim().eq_ignore_ascii_case("Bearer"))
+            .unwrap_or(false)
+        && body.trim() == "Unauthorized"
+}
+
+/// Probe the public URL for our own server. Asks for `/mcp`
+/// without credentials: reaching our server answers with the
+/// fingerprint in `response_is_ours`. Anything else, including
+/// Cloudflare 5xx pages and transport failures, is a failed probe.
+pub fn probe_public_url(url: &str) -> bool {
+    let probe_url = format!("{}/mcp", url.trim_end_matches('/'));
+    let agent = http_agent(PROBE_REQUEST_TIMEOUT, false);
+    let Ok(mut response) = agent
+        .get(&probe_url)
+        .header("User-Agent", "StudioLeash")
+        .call()
+    else {
+        return false;
+    };
+    let status = response.status().as_u16();
+    let www_authenticate = response
+        .headers()
+        .get("www-authenticate")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned);
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    response_is_ours(status, www_authenticate.as_deref(), &body)
 }
 
 /// Run `path --version` with a timeout. Returns the version text.
@@ -329,7 +421,8 @@ pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
     ensure_tls_provider();
     std::fs::create_dir_all(data_dir)
         .map_err(|err| format!("could not create data folder: {err}"))?;
-    let release_text = ureq::get(GITHUB_LATEST_URL)
+    let release_text = http_agent(Duration::from_secs(30), true)
+        .get(GITHUB_LATEST_URL)
         .header("User-Agent", "StudioLeash")
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -346,7 +439,8 @@ pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
     } else {
         data_dir.join("cloudflared")
     };
-    let mut response = ureq::get(&asset_url)
+    let mut response = http_agent(Duration::from_secs(300), true)
+        .get(&asset_url)
         .header("User-Agent", "StudioLeash")
         .call()
         .map_err(|err| format!("could not download cloudflared: {err}"))?;
@@ -374,13 +468,18 @@ pub async fn run_tunnel_supervisor(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut previous_url: Option<String> = None;
+    let mut probe_tracker = ProbeTracker::new();
     loop {
+        probe_tracker.reset();
         {
             let mut status = handle.write().await;
-            status.phase = TunnelPhase::Starting;
+            mark_tunnel_not_up(
+                &mut status,
+                TunnelPhase::Starting,
+                "Tunnel starting.".to_owned(),
+            );
             status.path = Some(binary.clone());
             status.version = Some(version.clone());
-            status.detail = "Tunnel starting.".to_owned();
         }
         let _ = log.send("Tunnel starting.".to_owned()).await;
         let mut command = tokio::process::Command::new(&binary);
@@ -410,12 +509,12 @@ pub async fn run_tunnel_supervisor(
                 };
                 {
                     let mut status = handle.write().await;
-                    status.phase = if missing {
+                    let phase = if missing {
                         TunnelPhase::Missing
                     } else {
                         TunnelPhase::Down
                     };
-                    status.detail = detail.clone();
+                    mark_tunnel_not_up(&mut status, phase, detail.clone());
                 }
                 let _ = log.send(detail).await;
                 if missing {
@@ -471,13 +570,19 @@ pub async fn run_tunnel_supervisor(
                     match line {
                         Some(line) => {
                             if let Some(url) = parse_tunnel_url(&line) {
-                                let changed = previous_url.as_deref() != Some(url.as_str());
+                                let changed =
+                                    is_real_url_change(previous_url.as_deref(), &url);
+                                let first_url = previous_url.is_none();
                                 previous_url = Some(url.clone());
+                                probe_tracker.reset();
                                 {
                                     let mut status = handle.write().await;
                                     status.phase = TunnelPhase::Up;
                                     status.url = Some(url.clone());
                                     status.detail = "Tunnel up.".to_owned();
+                                }
+                                if first_url {
+                                    let _ = log.send("Tunnel up.".to_owned()).await;
                                 }
                                 if changed {
                                     let message = new_url_message(&url);
@@ -515,19 +620,33 @@ pub async fn run_tunnel_supervisor(
                             tokio::task::spawn_blocking(move || probe_public_url(&current_url))
                                 .await
                                 .unwrap_or(false);
-                        if !reachable {
+                        if probe_tracker.record(reachable) {
+                            probe_tracker.reset();
+                            let detail = format!(
+                                "Tunnel URL check failed {} times in a row. \
+                                 Restarting tunnel.",
+                                PROBE_FAILURES_TO_RESTART
+                            );
                             {
                                 let mut status = handle.write().await;
-                                status.phase = TunnelPhase::Down;
-                                status.detail =
-                                    "Tunnel URL check failed. Restarting tunnel.".to_owned();
+                                mark_tunnel_not_up(
+                                    &mut status,
+                                    TunnelPhase::Down,
+                                    detail.clone(),
+                                );
                             }
-                            let _ = log
-                                .send("Tunnel URL check failed. Restarting tunnel.".to_owned())
-                                .await;
+                            let _ = log.send(detail).await;
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             break;
+                        } else if !reachable {
+                            let _ = log
+                                .send(format!(
+                                    "Tunnel URL check failed ({}/{}).",
+                                    probe_tracker.failures(),
+                                    PROBE_FAILURES_TO_RESTART
+                                ))
+                                .await;
                         }
                     }
                 }
@@ -535,8 +654,11 @@ pub async fn run_tunnel_supervisor(
         }
         {
             let mut status = handle.write().await;
-            status.phase = TunnelPhase::Down;
-            status.detail = "Tunnel died. Restarting.".to_owned();
+            mark_tunnel_not_up(
+                &mut status,
+                TunnelPhase::Down,
+                "Tunnel died. Restarting.".to_owned(),
+            );
         }
         let _ = log.send("Tunnel died. Restarting.".to_owned()).await;
         if wait_shutdown_or_delay(&mut shutdown, Duration::from_secs(5)).await {
@@ -605,6 +727,72 @@ mod tests {
     fn new_url_message_has_url_for_clipboard_only() {
         let message = new_url_message("https://abc.trycloudflare.com");
         assert!(message.contains("https://abc.trycloudflare.com"));
+    }
+
+    #[test]
+    fn only_our_own_response_counts_as_up() {
+        // Our server, reached through the tunnel without credentials.
+        assert!(response_is_ours(401, Some("Bearer"), "Unauthorized\n"));
+        assert!(response_is_ours(401, Some("bearer"), "Unauthorized"));
+        // Cloudflare error pages for a dead tunnel are not our server.
+        assert!(!response_is_ours(
+            502,
+            None,
+            "<html>cloudflare error</html>"
+        ));
+        assert!(!response_is_ours(530, None, "error 530"));
+        assert!(!response_is_ours(503, None, "Service Unavailable"));
+        // Other answers from anyone are not our fingerprint either.
+        assert!(!response_is_ours(200, None, "Unauthorized"));
+        assert!(!response_is_ours(404, None, "Unauthorized"));
+        assert!(!response_is_ours(401, None, "Unauthorized"));
+        assert!(!response_is_ours(401, Some("Basic"), "Unauthorized"));
+        assert!(!response_is_ours(401, Some("Bearer"), "someone else"));
+    }
+
+    #[test]
+    fn restart_needs_three_failed_probes_in_a_row() {
+        let mut tracker = ProbeTracker::new();
+        assert!(!tracker.record(false));
+        assert_eq!(tracker.failures(), 1);
+        assert!(!tracker.record(false));
+        assert_eq!(tracker.failures(), 2);
+        // A success in between resets the count.
+        assert!(!tracker.record(true));
+        assert_eq!(tracker.failures(), 0);
+        assert!(!tracker.record(false));
+        assert!(!tracker.record(false));
+        assert!(tracker.record(false), "third failure in a row restarts");
+        tracker.reset();
+        assert_eq!(tracker.failures(), 0);
+        assert_eq!(PROBE_FAILURES_TO_RESTART, 3);
+    }
+
+    #[test]
+    fn not_up_status_clears_stored_url() {
+        let mut status = TunnelStatus {
+            phase: TunnelPhase::Up,
+            url: Some("https://abc.trycloudflare.com".to_owned()),
+            path: None,
+            version: None,
+            detail: "Tunnel up.".to_owned(),
+        };
+        mark_tunnel_not_up(&mut status, TunnelPhase::Down, "Tunnel died.".to_owned());
+        assert_eq!(status.phase, TunnelPhase::Down);
+        assert_eq!(status.url, None);
+    }
+
+    #[test]
+    fn first_url_is_not_a_change() {
+        assert!(!is_real_url_change(None, "https://a.trycloudflare.com"));
+        assert!(!is_real_url_change(
+            Some("https://a.trycloudflare.com"),
+            "https://a.trycloudflare.com"
+        ));
+        assert!(is_real_url_change(
+            Some("https://a.trycloudflare.com"),
+            "https://b.trycloudflare.com"
+        ));
     }
 
     #[test]

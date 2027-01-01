@@ -220,3 +220,54 @@ Append only. Each entry: date or phase, decision, why. Include failures.
   clippy, tests, release build, artifact upload) on commit
   b7178c4. The ring TLS provider built cleanly with MSVC through
   the cc crate, with no aws-lc native build.
+
+## Phase 2 fixes (owner review round)
+
+- Job handle (`job.rs`): `JobGuard` no longer closes the job handle
+  on drop. This process is a member of the kill-on-close job, so
+  closing the last handle while running terminated the app itself
+  before main could print deferred errors. The handle now stays
+  open until process exit; the OS closes it then, the job closes,
+  and the children are killed. Error paths in `create` still close
+  the handle before the process joins the job, which is safe. The
+  unit test drops a created guard immediately: on Windows a
+  regression would kill the test process outright.
+- Tunnel probe (`tunnel.rs`): a probe now counts as up only for
+  our own server's unauthenticated fingerprint (401, `Bearer`
+  challenge, body `Unauthorized` from `auth::require_bearer`, the
+  exact response at `/mcp` with no credentials). The phase 2 probe
+  counted any HTTP status as up, including Cloudflare 5xx pages
+  served for a dead tunnel, which hid real outages. Probe logic
+  is split into a pure `response_is_ours` so the fingerprint is
+  unit tested without a tunnel.
+- Probe tolerance and HTTP timeouts: one failed probe no longer
+  restarts the tunnel. `ProbeTracker` needs 3 consecutive failures
+  (a success resets the count; the count also resets on URL up and
+  on tunnel restart) before the supervisor kills and restarts
+  cloudflared. All ureq requests now run on agents with a global
+  timeout: 10 seconds for probes, 30 seconds for the GitHub
+  release lookup, 300 seconds for the binary download (a global
+  budget, not a per-read one, because the download is one file).
+- Stored URL clearing: `mark_tunnel_not_up` sets the phase and
+  `url = None` together, and is used for Starting, spawn failure
+  (Down or Missing), probe-triggered restart, and child exit. The
+  phase 2 code left the old URL in `status.url` while Down, so
+  Copy Invite could copy a dead URL. Intermediate probe failures
+  (1 or 2 of 3) keep the URL, since the tunnel is still treated
+  as up during the tolerance window.
+- First URL: the clipboard "URL changed" message and its log line
+  now fire only on a real change (`is_real_url_change`: a previous
+  URL exists and differs). Phase 2 compared against `None` and
+  fired on the first URL too. The first URL logs "Tunnel up."
+  with no clipboard copy. The TUI alert already required a
+  previous URL.
+- Timeout wording (`bridge.rs`): timing out drops our waiting
+  future, but the request was already sent to Studio and Studio
+  may still run it to completion. The message no longer says the
+  call was not completed. It says the call may still be running
+  in Studio, may already or still take effect, and that the agent
+  must check in Studio whether it happened before retrying.
+- Phase 4 warning recorded in `handoff.md`: Ask wait (60s) plus
+  the 90s call limit exceeds Cloudflare's roughly 100s request
+  limit, so phase 4 must budget approval wait and call time
+  together against the tunnel limit.

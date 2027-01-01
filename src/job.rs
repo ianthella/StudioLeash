@@ -1,6 +1,12 @@
 //! Windows Job Object with kill-on-close. Children assigned to the job
 //! are killed when the job closes, so no Studio or cloudflared process
 //! survives a quit, crash, or closed window. No-op on other platforms.
+//!
+//! The handle is deliberately never closed while this process runs.
+//! This process is a member of the job, so closing the last handle
+//! would close the job and, with kill-on-close set, terminate this
+//! process on the spot. The OS closes the handle when the process
+//! exits, and only then does the job close and its children die.
 
 #[cfg(windows)]
 pub struct JobGuard {
@@ -71,11 +77,10 @@ impl JobGuard {
 #[cfg(windows)]
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        if self.handle != 0 {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.handle as _);
-            }
-        }
+        // Intentionally do not CloseHandle the job. Dropping this
+        // guard must leave the handle open until process exit (see
+        // the module notes). Reading the field marks it as used.
+        let _ = self.handle;
     }
 }
 
@@ -84,10 +89,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_succeeds_or_reports() {
-        // On non-Windows this is always Ok. On Windows it may fail if the
-        // test runner already uses a job; either result is acceptable here,
-        // the caller logs a warning and continues.
-        let _ = JobGuard::create();
+    fn dropping_guard_keeps_job_open() {
+        // On non-Windows this is always Ok and dropping means nothing.
+        // On Windows create may fail if the test runner already uses a
+        // job; either result is acceptable here. What matters is the
+        // drop below: if it closed the job
+        // handle, kill-on-close would terminate this test process
+        // here and the test run would die with it.
+        let guard = JobGuard::create();
+        drop(guard);
     }
 }
