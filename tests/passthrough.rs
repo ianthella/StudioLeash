@@ -4,11 +4,56 @@
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+/// Each test spawns a server and a fake Studio child. Bounding how many
+/// run at once keeps a two core machine from stalling a request behind
+/// a spawn storm.
+const MAX_CONCURRENT_SERVERS: usize = 4;
+
+struct ServerSlots {
+    in_use: Mutex<usize>,
+    freed: Condvar,
+}
+
+fn server_slots() -> &'static ServerSlots {
+    static SLOTS: OnceLock<ServerSlots> = OnceLock::new();
+    SLOTS.get_or_init(|| ServerSlots {
+        in_use: Mutex::new(0),
+        freed: Condvar::new(),
+    })
+}
+
+/// Held for as long as a server is alive. Dropping it lets the next
+/// test spawn.
+struct ServerSlot;
+
+impl ServerSlot {
+    fn acquire() -> Self {
+        let slots = server_slots();
+        let mut in_use = slots.in_use.lock().expect("slot lock");
+        while *in_use >= MAX_CONCURRENT_SERVERS {
+            in_use = slots.freed.wait(in_use).expect("slot wait");
+        }
+        *in_use += 1;
+        Self
+    }
+}
+
+impl Drop for ServerSlot {
+    fn drop(&mut self) {
+        let slots = server_slots();
+        let mut in_use = slots.in_use.lock().expect("slot lock");
+        *in_use = in_use.saturating_sub(1);
+        slots.freed.notify_one();
+    }
+}
 
 struct RunningServer {
     child: Child,
@@ -17,6 +62,16 @@ struct RunningServer {
     url: String,
     join_key: String,
     session_key: Mutex<Option<String>>,
+    /// The data folder this instance uses, so tests can read or plant
+    /// the rules file. Shared with the child through
+    /// STUDIOLEASH_DATA_DIR.
+    data_dir: PathBuf,
+    /// Every console line seen so far, and the cursor of the next one a
+    /// wait may match.
+    seen: Mutex<Vec<String>>,
+    seen_cursor: Mutex<usize>,
+    /// Released when this server drops, so the next test can spawn.
+    _slot: ServerSlot,
 }
 
 impl RunningServer {
@@ -48,13 +103,42 @@ impl Drop for RunningServer {
     }
 }
 
+/// A server whose rules allow every fake tool, so these tests exercise
+/// passthrough, admission, and timeouts rather than the approval popup.
+/// Approvals have their own tests below.
 fn spawn_server(instance: &str) -> RunningServer {
-    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
-    spawn_server_with(instance, fake, &[])
+    spawn_server_with_rules_allowed(instance, &[])
 }
 
-fn spawn_server_with(instance: &str, studio_program: &str, extra_args: &[&str]) -> RunningServer {
+static DATA_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh data folder per test process, so a rules file written by one
+/// test never changes the rules another test starts with.
+fn fresh_data_dir(instance: &str) -> PathBuf {
+    let n = DATA_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "studioleash-test-{}-{}-{}",
+        std::process::id(),
+        instance,
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create data dir");
+    dir
+}
+
+/// Spawn a server, letting the caller plant files in its data folder
+/// first (for example a saved rules file).
+fn spawn_server_prepared(
+    instance: &str,
+    studio_program: &str,
+    extra_args: &[&str],
+    prepare: impl FnOnce(&std::path::Path),
+) -> RunningServer {
+    let slot = ServerSlot::acquire();
     let main_bin = env!("CARGO_BIN_EXE_studioleash");
+    let data_dir = fresh_data_dir(instance);
+    prepare(&data_dir);
     let mut args: Vec<&str> = vec![
         "--port",
         "0",
@@ -67,6 +151,7 @@ fn spawn_server_with(instance: &str, studio_program: &str, extra_args: &[&str]) 
     let mut child = Command::new(main_bin)
         .args(&args)
         .env("STUDIOLEASH_INSTANCE_NAME", instance)
+        .env("STUDIOLEASH_DATA_DIR", &data_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -113,23 +198,63 @@ fn spawn_server_with(instance: &str, studio_program: &str, extra_args: &[&str]) 
         url: url.unwrap(),
         join_key: join_key.unwrap(),
         session_key: Mutex::new(None),
+        data_dir,
+        seen: Mutex::new(Vec::new()),
+        seen_cursor: Mutex::new(0),
+        _slot: slot,
     }
 }
 
-/// Wait until a console stdout line satisfies `matches`. Lines are
-/// consumed in order, so callers wait for one event at a time.
+/// Most console lines kept for the searches below.
+const MAX_SEEN_LINES: usize = 4096;
+
+/// Wait until a console line satisfies `matches`. Lines arrive in order
+/// and every line is kept, so a match for any output still in the
+/// window is found even when a burst of lines (a kick prints several at
+/// once) overtakes the caller.
 fn wait_for_stdout(server: &RunningServer, mut matches: impl FnMut(&str) -> bool) -> String {
-    let receiver = server.stdout_lines.lock().expect("stdout lock");
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    // One cursor per server, so a wait never matches a line that an
+    // earlier wait already used. Lines are consumed in the order they
+    // were printed, and nothing redelivers an old one.
     loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        assert!(!remain.is_zero(), "timed out waiting for console output");
-        let line = receiver
-            .recv_timeout(remain)
-            .expect("studioleash stdout closed");
-        if matches(&line) {
-            return line;
+        let next = {
+            let receiver = server.stdout_lines.lock().expect("stdout lock");
+            receiver.try_recv().ok()
+        };
+        if let Some(line) = next {
+            let mut seen = server.seen.lock().expect("seen lock");
+            if seen.len() >= MAX_SEEN_LINES {
+                seen.remove(0);
+                let mut cursor = server.seen_cursor.lock().expect("cursor lock");
+                *cursor = cursor.saturating_sub(1);
+            }
+            seen.push(line);
+            continue;
         }
+        {
+            let seen = server.seen.lock().expect("seen lock");
+            let mut cursor = server.seen_cursor.lock().expect("cursor lock");
+            while *cursor < seen.len() {
+                let line = &seen[*cursor];
+                if matches(line) {
+                    let found = line.clone();
+                    *cursor += 1;
+                    return found;
+                }
+                *cursor += 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            let seen = server.seen.lock().expect("seen lock");
+            let tail: Vec<String> = seen.iter().rev().take(12).cloned().collect();
+            panic!(
+                "timed out waiting for console output (saw {} lines, last ones: {})",
+                seen.len(),
+                tail.join(" / ")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -144,6 +269,13 @@ fn console_command(server: &RunningServer, command: &str) {
     let mut stdin = server.stdin.lock().expect("stdin lock");
     writeln!(stdin, "{command}").expect("write console command");
     stdin.flush().expect("flush console command");
+}
+
+/// Wait for a reply that should arrive shortly, and say so plainly when
+/// it does not. Failing here beats hanging the whole test process.
+fn receive_reply(rx: &mpsc::Receiver<HttpResponse>, wait: Duration, what: &str) -> HttpResponse {
+    rx.recv_timeout(wait)
+        .unwrap_or_else(|_| panic!("no reply after {what} within {wait:?}"))
 }
 
 struct HttpResponse {
@@ -245,6 +377,62 @@ fn parse_response_json(response: HttpResponse) -> (u16, Value) {
             .unwrap_or_else(|err| panic!("response is not JSON ({err}): {}", response.body))
     };
     (response.status, value)
+}
+
+/// The rules file this instance uses. Kept for tests that check the
+/// file the app writes.
+#[allow(dead_code)]
+fn rules_path(server: &RunningServer) -> PathBuf {
+    server.data_dir.join("permissions.json")
+}
+
+/// The rules file text for a set of rules, in the format the app
+/// writes.
+fn rules_text(rules: &[(&str, &str)]) -> String {
+    let entries: Vec<String> = rules
+        .iter()
+        .map(|(tool, rule)| format!("\"{tool}\": \"{rule}\""))
+        .collect();
+    format!(
+        "{{\n  \"version\": 1,\n  \"rules\": {{ {} }}\n}}\n",
+        entries.join(", ")
+    )
+}
+
+/// Start the fake Studio server with these rules already saved, the way
+/// a user who set rules in an earlier run would have them.
+fn spawn_server_allowing(instance: &str, rules: &[(&str, &str)]) -> RunningServer {
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    let text = rules_text(rules);
+    spawn_server_prepared(instance, fake, &[], move |dir| {
+        std::fs::write(dir.join("permissions.json"), &text).expect("write rules file");
+    })
+}
+
+/// The tools the fake Studio server offers.
+const FAKE_TOOLS: [&str; 3] = ["echo", "fail", "sleep"];
+
+/// Start a server whose rules allow every fake tool, so a test can talk
+/// about passthrough, timeouts, or admission without an approval popup
+/// in the way. Rules for tools the rules file never mentions still
+/// start at Ask.
+fn spawn_server_with_rules_allowed(instance: &str, extra_args: &[&str]) -> RunningServer {
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    let rules: Vec<(&str, &str)> = FAKE_TOOLS.iter().map(|tool| (*tool, "allow")).collect();
+    let text = rules_text(&rules);
+    let args: Vec<&str> = extra_args.to_vec();
+    spawn_server_prepared(instance, fake, &args, move |dir| {
+        std::fs::write(dir.join("permissions.json"), &text).expect("write rules file");
+    })
+}
+
+/// Type `allow` or `denycall` for a waiting approval. The approval
+/// popup ignores input for its first half second, and the console keeps
+/// the same rule, so this waits out the grace period first. A person
+/// physically cannot type faster than that.
+fn answer_approval(server: &RunningServer, command: &str) {
+    std::thread::sleep(Duration::from_millis(700));
+    console_command(server, command);
 }
 
 struct RegisterReply {
@@ -423,7 +611,29 @@ fn session_required_tunnel_host_accepted_and_tools_pass_through() {
     assert_eq!(failed["result"]["isError"], Value::Bool(true));
     assert_eq!(result_text(&failed), "fake failure");
 
-    let unknown = call(&server, 5, "nope", json!({}));
+    // A tool name Studio has never listed is a new tool, so it starts at
+    // Ask even with the other rules allowed. Once allowed, Studio's own
+    // protocol error for it passes through unchanged.
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "nope", "arguments": {}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    std::thread::spawn(move || {
+        let response = post(&address, Some(&session), None, true, &payload);
+        let _ = tx.send(response);
+    });
+    let waiting = wait_for_stdout(&server, |line| line.contains("asks for permission"));
+    assert!(waiting.contains("nope"), "{waiting}");
+    answer_approval(&server, "allow");
+    let response = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("nope reply");
+    let unknown: Value = serde_json::from_str(&response.body).expect("nope reply json");
     assert_eq!(unknown["error"]["code"], -32602, "unknown tool: {unknown}");
 }
 
@@ -468,7 +678,17 @@ fn overlapping_tool_call_is_rejected() {
 
 #[test]
 fn studio_down_keeps_serving_and_says_retry() {
-    let mut server = spawn_server_with("studio-down", "studioleash-nonexistent-command-xyz", &[]);
+    // echo is allowed by rule, so the call is not held for approval and
+    // reaches the Studio connection check.
+    let rules = rules_text(&[("echo", "allow")]);
+    let mut server = spawn_server_prepared(
+        "studio-down",
+        "studioleash-nonexistent-command-xyz",
+        &[],
+        move |dir| {
+            std::fs::write(dir.join("permissions.json"), &rules).expect("write rules file");
+        },
+    );
     // Admission does not depend on Studio: the seat can be taken
     // while Studio is down, and tool calls then say what to switch on.
     register_and_accept(&server, "down-agent");
@@ -507,22 +727,18 @@ fn studio_down_keeps_serving_and_says_retry() {
 
 #[test]
 fn hung_tool_call_times_out_and_frees_the_gate() {
-    let server = spawn_server_with(
-        "timeout",
-        env!("CARGO_BIN_EXE_fake_studio_mcp"),
-        &["--tool-timeout-secs", "1"],
-    );
+    let server = spawn_server_with_rules_allowed("timeout", &["--tool-timeout-secs", "2"]);
     register_and_accept(&server, "timeout-agent");
     initialize(&server, None);
     wait_for_tools(&server);
 
-    // The sleep tool runs for 3 seconds upstream, but the bridge
-    // timeout is 1 second in this test. The call must fail with a
+    // The sleep tool runs for 6 seconds upstream, but the bridge
+    // timeout is 2 seconds in this test. The call must fail with a
     // clear timeout error instead of holding the gate forever.
-    let slept = call(&server, 3, "sleep", json!({"ms": 3000}));
+    let slept = call(&server, 3, "sleep", json!({"ms": 6000}));
     assert_eq!(slept["result"]["isError"], Value::Bool(true), "{slept}");
     let text = result_text(&slept);
-    assert!(text.contains("did not answer within 1 seconds"), "{text}");
+    assert!(text.contains("did not answer within 2 seconds"), "{text}");
     assert!(text.contains("Retry"), "{text}");
 
     // The gate is free again, so the next call goes through.
@@ -784,11 +1000,11 @@ fn only_one_registration_can_be_pending() {
 
 #[test]
 fn pending_registration_denies_itself_at_the_timeout() {
-    let server = spawn_server_with(
-        "admission-timeout",
-        env!("CARGO_BIN_EXE_fake_studio_mcp"),
-        &["--register-timeout-secs", "1"],
-    );
+    // Two seconds rather than one: the console watcher polls every
+    // 100 ms, and a busy machine must still see the pending line before
+    // the deadline sweeps it away.
+    let server =
+        spawn_server_with_rules_allowed("admission-timeout", &["--register-timeout-secs", "2"]);
     let reply_rx = spawn_register(&server, "slow-agent");
     wait_for_line(&server, "wants to join");
     // Nobody types accept or deny. The request must deny itself.
@@ -798,7 +1014,7 @@ fn pending_registration_denies_itself_at_the_timeout() {
     assert_eq!(reply.status, 403, "timeout reply: {}", reply.value);
     assert_eq!(reply.value["status"], "denied", "{}", reply.value);
     let error = reply.value["error"].as_str().expect("error text");
-    assert!(error.contains("Timed out after 1 seconds"), "{error}");
+    assert!(error.contains("Timed out after 2 seconds"), "{error}");
 
     register_and_accept(&server, "next-agent");
 }
@@ -848,9 +1064,28 @@ fn invalid_names_and_bad_join_keys_are_rejected() {
         value["error"]
             .as_str()
             .expect("error")
-            .contains("control characters"),
+            .contains("control or invisible characters"),
         "{value}"
     );
+
+    // Invisible and bidirectional characters are rejected like controls.
+    for bad in [
+        "bidi\u{202e}name",
+        "zero\u{200b}width",
+        "iso\u{2066}late",
+        "bom\u{feff}",
+    ] {
+        let (status, value) =
+            post_json_path(&address, "/register", Some(&join), &json!({"name": bad}));
+        assert_eq!(status, 400, "hostile name {bad:?}: {value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .expect("error")
+                .contains("control or invisible characters"),
+            "{value}"
+        );
+    }
 
     let (status, value) =
         post_json_path(&address, "/register", Some(&join), &json!({"name": "   "}));
@@ -918,4 +1153,316 @@ fn kick_voids_both_keys_and_the_new_join_key_registers() {
     wait_for_tools(&server);
     let echoed = call(&server, 3, "echo", json!({"text": "after kick"}));
     assert_eq!(result_text(&echoed), "after kick");
+}
+
+#[test]
+fn a_new_tool_asks_for_approval_and_allow_runs_that_exact_call() {
+    // No rules file at all: every tool, including new ones, starts Ask.
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    let server = spawn_server_prepared("ask-allow", fake, &[], |_| {});
+    register_and_accept(&server, "ask-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    // tools/list sees the fake tools and registers them as Ask. Nothing
+    // is allowed yet, and the rules file now holds all three as ask.
+    let rules = std::fs::read_to_string(rules_path(&server)).expect("rules file");
+    assert!(rules.contains("\"echo\": \"ask\""), "{rules}");
+    // Only the tools Studio listed are in the file: nothing is
+    // hardcoded on the StudioLeash side.
+    assert!(!rules.contains("\"execute_luau\""), "{rules}");
+    assert!(!rules.contains("\"allow\""), "{rules}");
+
+    // A call with an Ask rule waits. It is not sent to Studio yet, so
+    // the console says it is waiting and asks for allow or denycall.
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "approved text"}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    let address_for_thread = address.clone();
+    let session_for_thread = session.clone();
+    let payload_for_thread = payload.clone();
+    std::thread::spawn(move || {
+        let response = post(
+            &address_for_thread,
+            Some(&session_for_thread),
+            None,
+            true,
+            &payload_for_thread,
+        );
+        let _ = tx.send(response);
+    });
+
+    let waiting = wait_for_stdout(&server, |line| {
+        line.contains("asks for permission") && line.contains("execute")
+            || line.contains("asks for permission")
+    });
+    assert!(waiting.contains("echo"), "{waiting}");
+    assert!(waiting.contains("approved text"), "{waiting}");
+    assert!(waiting.contains("allow or denycall"), "{waiting}");
+
+    // The request has not been answered while nobody decided.
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    answer_approval(&server, "allow");
+    let response = receive_reply(&rx, Duration::from_secs(15), "allow");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let value: Value = serde_json::from_str(&response.body).expect("call reply json");
+    assert_ne!(value["result"]["isError"], Value::Bool(true), "{value}");
+    assert_eq!(result_text(&value), "approved text");
+
+    // Allowing a rule through the UI is not a thing this test can do,
+    // but the console log shows the call and its arguments.
+    let line = wait_for_line(&server, "| approved text");
+    assert!(line.contains("echo"), "{line}");
+}
+
+#[test]
+fn ask_rule_denied_by_the_user_never_reaches_studio() {
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    let server = spawn_server_prepared("ask-deny", fake, &[], |_| {});
+    register_and_accept(&server, "deny-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "must not run"}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    let address_for_thread = address.clone();
+    let session_for_thread = session.clone();
+    std::thread::spawn(move || {
+        let response = post(
+            &address_for_thread,
+            Some(&session_for_thread),
+            None,
+            true,
+            &payload,
+        );
+        let _ = tx.send(response);
+    });
+    wait_for_line(&server, "asks for permission");
+    answer_approval(&server, "denycall");
+
+    let response = receive_reply(&rx, Duration::from_secs(15), "denycall");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let value: Value = serde_json::from_str(&response.body).expect("call reply json");
+    assert_eq!(value["result"]["isError"], Value::Bool(true), "{value}");
+    let text = result_text(&value);
+    assert!(text.contains("denied"), "{text}");
+    assert!(text.contains("not sent to Studio"), "{text}");
+    // The fake echo never ran, so its text is nowhere in the result.
+    assert!(!text.contains("must not run"), "{text}");
+
+    // The gate is free again afterwards: a second call also waits for
+    // its own decision rather than hanging behind the denied one.
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "second"}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    std::thread::spawn(move || {
+        let response = post(&address, Some(&session), None, true, &payload);
+        let _ = tx.send(response);
+    });
+    wait_for_line(&server, "asks for permission");
+    answer_approval(&server, "allow");
+    let response = receive_reply(&rx, Duration::from_secs(15), "second allow");
+    let value: Value = serde_json::from_str(&response.body).expect("second reply json");
+    assert_eq!(result_text(&value), "second");
+}
+
+#[test]
+fn ask_rule_denies_itself_at_the_timeout() {
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    // A one second approval wait, so the timeout is quick to observe.
+    let server = spawn_server_prepared("ask-timeout", fake, &["--ask-timeout-secs", "1"], |_| {});
+    register_and_accept(&server, "timeout-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "nobody decides"}}
+    });
+    let (status, value) = post_json(&address, Some(&session), None, true, &payload);
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["result"]["isError"], Value::Bool(true), "{value}");
+    let text = result_text(&value);
+    assert!(
+        text.contains("timed out waiting for approval after 1 seconds"),
+        "{text}"
+    );
+    assert!(text.contains("was not sent to Studio"), "{text}");
+    assert!(text.contains("will not run later"), "{text}");
+
+    // The gate is free and the next call asks again.
+    assert!(wait_for_stdout(&server, |line| line.contains("asks for permission")).contains("echo"));
+}
+
+#[test]
+fn allow_rule_runs_without_a_popup_and_rules_persist_across_a_restart() {
+    // A rules file that allows echo and denies fail, as a returning user
+    // would have saved it.
+    let server = spawn_server_allowing(
+        "rules-persist",
+        &[("echo", "allow"), ("fail", "deny"), ("sleep", "ask")],
+    );
+    register_and_accept(&server, "rules-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    // Allow: runs straight away, with no approval wait.
+    let echoed = call(&server, 7, "echo", json!({"text": "no popup"}));
+    assert_ne!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
+    assert_eq!(result_text(&echoed), "no popup");
+
+    // Deny: refused without reaching Studio and without a popup.
+    let denied = call(&server, 8, "fail", json!({}));
+    assert_eq!(denied["result"]["isError"], Value::Bool(true), "{denied}");
+    let text = result_text(&denied);
+    assert!(text.contains("denied"), "{text}");
+    assert!(text.contains("not sent to Studio"), "{text}");
+    assert!(!text.contains("fake failure"), "{text}");
+
+    // Ask: waits for a decision even though the other rules are Allow.
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "sleep", "arguments": {"ms": 1}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    std::thread::spawn(move || {
+        let response = post(&address, Some(&session), None, true, &payload);
+        let _ = tx.send(response);
+    });
+    let waiting = wait_for_stdout(&server, |line| line.contains("asks for permission"));
+    assert!(waiting.contains("sleep"), "{waiting}");
+    answer_approval(&server, "allow");
+    let response = receive_reply(&rx, Duration::from_secs(15), "sleep allow");
+    let value: Value = serde_json::from_str(&response.body).expect("sleep reply json");
+    assert_eq!(result_text(&value), "slept 1ms");
+
+    // The rules file is still what the user saved: setting rules by hand
+    // is not undone by using them.
+    let rules = std::fs::read_to_string(rules_path(&server)).expect("rules file");
+    assert!(rules.contains("\"echo\": \"allow\""), "{rules}");
+    assert!(rules.contains("\"fail\": \"deny\""), "{rules}");
+    assert!(rules.contains("\"sleep\": \"ask\""), "{rules}");
+}
+
+#[test]
+fn a_corrupt_rules_file_asks_for_everything() {
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    // A file that looks like it grants Allow but is not valid JSON. It
+    // must not grant anything: every call asks.
+    let server = spawn_server_prepared("rules-corrupt", fake, &[], |dir| {
+        std::fs::write(
+            dir.join("permissions.json"),
+            "{\"version\": 1, \"rules\": {\"echo\": \"allow\"}, oops",
+        )
+        .expect("write corrupt rules");
+    });
+    register_and_accept(&server, "corrupt-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "asked anyway"}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    let address_for_thread = address.clone();
+    let session_for_thread = session.clone();
+    std::thread::spawn(move || {
+        let response = post(
+            &address_for_thread,
+            Some(&session_for_thread),
+            None,
+            true,
+            &payload,
+        );
+        let _ = tx.send(response);
+    });
+
+    // It asks, which is what a corrupt file means. Allow never applies.
+    let waiting = wait_for_stdout(&server, |line| line.contains("asks for permission"));
+    assert!(waiting.contains("echo"), "{waiting}");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+
+    // Denying is the safe outcome, and the call never ran.
+    answer_approval(&server, "denycall");
+    let response = receive_reply(&rx, Duration::from_secs(15), "corrupt rules denycall");
+    let value: Value = serde_json::from_str(&response.body).expect("reply json");
+    assert_eq!(value["result"]["isError"], Value::Bool(true), "{value}");
+    assert!(!result_text(&value).contains("asked anyway"), "{value}");
+}
+
+#[test]
+fn kick_cancels_a_waiting_approval_and_it_never_runs_later() {
+    // The sleep tool asks, and the agent is kicked while it waits.
+    let server = spawn_server_allowing("ask-kick", &[("echo", "allow"), ("sleep", "ask")]);
+    register_and_accept(&server, "kick-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {"name": "sleep", "arguments": {"ms": 1}}
+    });
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    std::thread::spawn(move || {
+        let response = post(&address, Some(&session), None, true, &payload);
+        let _ = tx.send(response);
+    });
+    let waiting = wait_for_stdout(&server, |line| line.contains("asks for permission"));
+    assert!(waiting.contains("sleep"), "{waiting}");
+
+    // Kick while the approval is waiting.
+    console_command(&server, "kick");
+    let cancelled = wait_for_stdout(&server, |line| line.contains("cancelled"));
+    assert!(cancelled.contains("sleep"), "{cancelled}");
+    assert!(cancelled.contains("will not run"), "{cancelled}");
+
+    // The waiting call ends as cancelled, not allowed.
+    let response = receive_reply(&rx, Duration::from_secs(15), "kick");
+    assert_eq!(response.status, 200, "{}", response.body);
+    let value: Value = serde_json::from_str(&response.body).expect("reply json");
+    assert_eq!(value["result"]["isError"], Value::Bool(true), "{value}");
+    let text = result_text(&value);
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(text.contains("will not run later"), "{text}");
+
+    // A typed allow afterwards has nothing left to approve.
+    std::thread::sleep(Duration::from_millis(700));
+    console_command(&server, "allow");
+    let line = wait_for_stdout(&server, |line| line.contains("No tool call is waiting"));
+    assert!(line.contains("No tool call is waiting"), "{line}");
 }

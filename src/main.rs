@@ -7,10 +7,13 @@ use std::time::Duration;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyModifiers};
 use studioleash::admission::{invite_text, Admission, AgentSeat, DecisionOutcome};
 use studioleash::app::{on_key, on_mouse, render, sanitize_for_terminal, App, AppAction, Popup};
-use studioleash::bridge::{new_studio_handle, StudioHandle};
+use studioleash::approval::{self, ApprovalDecision, ApprovalQueue};
+use studioleash::bridge::{new_studio_handle, RulesHandle, StudioHandle};
 use studioleash::clipboard::{Clipboard, SystemClipboard};
 use studioleash::config::{Config, ParsedArgs, USAGE};
 use studioleash::job::JobGuard;
+use studioleash::log_view::{log_timestamp, CallRecord};
+use studioleash::permissions::RuleStore;
 use studioleash::server;
 use studioleash::single_instance::SingleInstanceGuard;
 use studioleash::studio::{default_studio_command, StudioCommand};
@@ -183,7 +186,10 @@ fn spawn_console_watcher(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut previous = admission.snapshot().seat;
+        // Start from an empty seat, not from a snapshot. A registration
+        // that arrives before this task is first polled must still be
+        // announced, and taking a snapshot here would swallow it.
+        let mut previous = AgentSeat::Waiting;
         loop {
             tokio::select! {
                 biased;
@@ -195,7 +201,9 @@ fn spawn_console_watcher(
                 _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             let seat = admission.snapshot().seat;
+
             if seat != previous {
+                tracing::info!(?seat, "console watcher saw a seat change");
                 match &seat {
                     AgentSeat::Pending(name) => {
                         let _ = log
@@ -220,13 +228,14 @@ fn spawn_console_watcher(
     })
 }
 
-/// Console commands on stdin: accept, deny, kick. This is the
-/// console counterpart of the TUI popup and buttons. Each pending
-/// registration still needs its own typed decision. EOF (stdin
-/// closed, as in tests that never type) just ends this task; the
-/// server keeps running.
+/// Console commands on stdin: accept, deny, kick, allow, denycall.
+/// This is the console counterpart of the TUI popups and buttons. Each
+/// pending registration and each waiting approval needs its own typed
+/// decision. EOF (stdin closed, as in tests that never type) just ends
+/// this task; the server keeps running.
 fn spawn_console_commands(
     admission: Arc<Admission>,
+    approvals: Arc<ApprovalQueue>,
     tunnel_handle: TunnelHandle,
     local_url: String,
     clipboard: Arc<dyn Clipboard>,
@@ -258,7 +267,45 @@ fn spawn_console_commands(
                 "deny" => {
                     let _ = log.send(decision_log_line(admission.decide(false))).await;
                 }
+                "allow" => {
+                    let line = match approvals.decide(ApprovalDecision::Allow) {
+                        Some((request, _)) => format!(
+                            "Allowed \"{}\". It runs now.",
+                            sanitize_for_terminal(&request.tool)
+                        ),
+                        None if approvals.is_waiting() => {
+                            "Too soon. The approval popup ignores input for its first half second."
+                                .to_owned()
+                        }
+                        None => "No tool call is waiting for approval.".to_owned(),
+                    };
+                    let _ = log.send(line).await;
+                }
+                "denycall" => {
+                    let line = match approvals.decide(ApprovalDecision::Deny) {
+                        Some((request, _)) => format!(
+                            "Denied \"{}\". It was not sent to Studio.",
+                            sanitize_for_terminal(&request.tool)
+                        ),
+                        None if approvals.is_waiting() => {
+                            "Too soon. The approval popup ignores input for its first half second."
+                                .to_owned()
+                        }
+                        None => "No tool call is waiting for approval.".to_owned(),
+                    };
+                    let _ = log.send(line).await;
+                }
                 "kick" => {
+                    // A waiting approval is cancelled before anything
+                    // else, so a kick never leaves a call able to run.
+                    if let Some(request) = approvals.cancel() {
+                        let _ = log
+                            .send(format!(
+                                "Waiting approval for \"{}\" cancelled. It will not run.",
+                                sanitize_for_terminal(&request.tool)
+                            ))
+                            .await;
+                    }
                     let outcome = admission.kick();
                     let line = match &outcome.previous_agent {
                         Some(name) if outcome.had_session => format!(
@@ -292,7 +339,10 @@ fn spawn_console_commands(
                 }
                 _ => {
                     let _ = log
-                        .send("Unknown console command. Type accept, deny, or kick.".to_owned())
+                        .send(
+                            "Unknown console command. Type accept, deny, kick, allow, or denycall."
+                                .to_owned(),
+                        )
                         .await;
                 }
             }
@@ -330,6 +380,12 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let local_url = format!("http://{addr}");
 
     let data_dir = app_data_dir();
+    // Permission rules live in the data folder. A missing or corrupt
+    // file leaves every rule at Ask, never Allow.
+    let rules = Arc::new(std::sync::Mutex::new(RuleStore::load(
+        data_dir.join("permissions.json"),
+    )));
+    let approvals = Arc::new(ApprovalQueue::new());
     let tunnel_resolution: Option<Result<ResolvedCloudflared, String>> = if config.no_tunnel {
         None
     } else {
@@ -348,6 +404,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             listener,
             &local_url,
             admission,
+            rules,
+            approvals,
             command,
             tunnel_resolution,
             &data_dir,
@@ -360,6 +418,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             listener,
             &addr.to_string(),
             admission,
+            rules,
+            approvals,
             command,
             tunnel_resolution,
             job_warning,
@@ -369,11 +429,66 @@ async fn run(config: Config) -> anyhow::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One plain console line per tool call. Images and other binary
+/// content are placeholders in the record already, so no base64 can
+/// reach the console.
+fn console_call_line(record: &CallRecord) -> String {
+    let mut line = format!(
+        "{} {} [{}]",
+        log_timestamp(),
+        sanitize_for_terminal(&record.summary),
+        sanitize_for_terminal(&record.outcome)
+    );
+    for result in &record.result {
+        line.push_str(" | ");
+        line.push_str(&sanitize_for_terminal(result));
+    }
+    line
+}
+
+/// Console mode has no popup, so it prints when a tool call is waiting
+/// for an approval. The decision itself is the typed allow or denycall
+/// command; nothing is ever approved automatically.
+fn spawn_console_approval_echo(
+    approvals: Arc<ApprovalQueue>,
+    log: mpsc::Sender<String>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut shown: Option<u64> = None;
+        loop {
+            let waiting = approvals.snapshot();
+            let current = waiting.as_ref().map(|(request, _)| request.id);
+            if current != shown {
+                if let Some((request, remaining)) = &waiting {
+                    let arguments = if request.arguments.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        request.arguments.join(" ")
+                    };
+                    let _ = log
+                        .send(format!(
+                            "Tool \"{}\" asks for permission. Denies itself in {}. Arguments: {}. Type allow or denycall.",
+                            sanitize_for_terminal(&request.tool),
+                            approval::countdown_text(*remaining),
+                            sanitize_for_terminal(&arguments)
+                        ))
+                        .await;
+                }
+                shown = current;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_console(
     config: &Config,
     listener: tokio::net::TcpListener,
     addr: &str,
     admission: Arc<Admission>,
+    rules: RulesHandle,
+    approvals: Arc<ApprovalQueue>,
     command: StudioCommand,
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     job_warning: Option<String>,
@@ -386,6 +501,7 @@ async fn run_console(
     let studio_status = new_status_handle();
     let tunnel_handle = new_tunnel_handle();
     let (log_tx, mut log_rx) = mpsc::channel::<String>(256);
+    let (record_tx, mut record_rx) = mpsc::unbounded_channel::<CallRecord>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // The retry sender is held for the whole run. Dropping it would
@@ -416,6 +532,14 @@ async fn run_console(
         }
         None => {}
     }
+    // Call records print as plain console lines: the console has no
+    // detail view, and images are placeholders there too because the
+    // record lines never carry base64.
+    let record_task = tokio::spawn(async move {
+        while let Some(record) = record_rx.recv().await {
+            println!("{}", console_call_line(&record));
+        }
+    });
     let log_task = tokio::spawn(async move {
         while let Some(line) = log_rx.recv().await {
             println!("{line}");
@@ -427,8 +551,10 @@ async fn run_console(
     // automatic acceptance here.
     let watcher_task =
         spawn_console_watcher(admission.clone(), log_tx.clone(), shutdown_rx.clone());
+    let approval_echo_task = spawn_console_approval_echo(approvals.clone(), log_tx.clone());
     let commands_task = spawn_console_commands(
         admission.clone(),
+        approvals.clone(),
         tunnel_handle,
         format!("http://{addr}"),
         clipboard,
@@ -445,14 +571,21 @@ async fn run_console(
             invite_text(&format!("http://{addr}"), &join_key)
         );
     }
-    println!("Console commands: accept, deny, kick");
+    println!("Console commands: accept, deny, kick, allow, denycall");
     println!("Registration waits for accept or deny here. There is no automatic acceptance.");
+    println!("A tool call with an Ask rule waits for allow or denycall here.");
 
     let result = server::serve(
         listener,
-        studio_handle.clone(),
-        admission,
-        Duration::from_secs(config.tool_timeout_secs),
+        server::ServeOptions {
+            upstream: studio_handle.clone(),
+            admission,
+            rules,
+            approvals: approvals.clone(),
+            records: Some(record_tx),
+            tool_timeout: Duration::from_secs(config.tool_timeout_secs),
+            ask_timeout: Duration::from_secs(config.ask_timeout_secs),
+        },
         shutdown_rx.clone(),
     )
     .await;
@@ -463,7 +596,9 @@ async fn run_console(
         finish_task(task).await;
     }
     finish_task(watcher_task).await;
+    finish_task(approval_echo_task).await;
     finish_task(commands_task).await;
+    finish_task(record_task).await;
     finish_task(log_task).await;
     result
 }
@@ -499,6 +634,8 @@ async fn run_tui(
     listener: tokio::net::TcpListener,
     local_url: &str,
     admission: Arc<Admission>,
+    rules: RulesHandle,
+    approvals: Arc<ApprovalQueue>,
     command: StudioCommand,
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     data_dir: &Path,
@@ -512,6 +649,7 @@ async fn run_tui(
     let tunnel_handle = new_tunnel_handle();
     let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
     let (log_tx, mut log_rx) = mpsc::channel::<String>(256);
+    let (record_tx, mut record_rx) = mpsc::unbounded_channel::<CallRecord>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let (retry_tx, studio_task) = spawn_studio(
@@ -524,9 +662,15 @@ async fn run_tui(
 
     let mut server_task = tokio::spawn(server::serve(
         listener,
-        studio_handle.clone(),
-        admission.clone(),
-        Duration::from_secs(config.tool_timeout_secs),
+        server::ServeOptions {
+            upstream: studio_handle.clone(),
+            admission: admission.clone(),
+            rules: rules.clone(),
+            approvals: approvals.clone(),
+            records: Some(record_tx),
+            tool_timeout: Duration::from_secs(config.tool_timeout_secs),
+            ask_timeout: Duration::from_secs(config.ask_timeout_secs),
+        },
         shutdown_rx.clone(),
     ));
 
@@ -535,6 +679,12 @@ async fn run_tui(
         app.push_log(format!("Warning: {message}"));
     }
     app.push_log("StudioLeash started. Server listening on loopback.".to_owned());
+    if let Ok(store) = rules.lock() {
+        app.set_rules(&store);
+        if let Some(error) = store.error() {
+            app.push_log(format!("Warning: {error}"));
+        }
+    }
 
     let mut tunnel_task: Option<JoinHandle<()>> = None;
     match &tunnel_resolution {
@@ -580,6 +730,16 @@ async fn run_tui(
         while let Ok(line) = log_rx.try_recv() {
             app.push_log(line);
         }
+        while let Ok(record) = record_rx.try_recv() {
+            app.push_call(record);
+        }
+        // Sync the rules file and the waiting approval. A change comes
+        // from elsewhere (the bridge or the approvals queue), so it is
+        // picked up here rather than pushed.
+        if let Ok(store) = rules.lock() {
+            app.set_rules(&store);
+        }
+        app.set_approval(approvals.snapshot());
         app.set_studio(studio_status.read().await.clone());
         app.set_agent(admission.snapshot().seat);
         let tunnel_now = tunnel_handle.read().await.clone();
@@ -673,6 +833,14 @@ async fn run_tui(
                     }
                 }
                 AppAction::Kick => {
+                    // Cancel a waiting approval first: what was shown
+                    // will not run, and no later Allow can reach it.
+                    if let Some(request) = approvals.cancel() {
+                        app.push_log(format!(
+                            "Waiting approval for \"{}\" cancelled. It will not run.",
+                            sanitize_for_terminal(&request.tool)
+                        ));
+                    }
                     let outcome = admission.kick();
                     match &outcome.previous_agent {
                         Some(name) if outcome.had_session => {
@@ -706,6 +874,75 @@ async fn run_tui(
                 }
                 AppAction::DenyAgent => {
                     app.push_log(decision_log_line(admission.decide(false)));
+                }
+                AppAction::ApproveCall => match approvals.decide(ApprovalDecision::Allow) {
+                    Some((request, _)) => app.push_log(format!(
+                        "Approved \"{}\". It runs now.",
+                        sanitize_for_terminal(&request.tool)
+                    )),
+                    None => app.push_log("No tool call is waiting for approval.".to_owned()),
+                },
+                AppAction::DenyCall => match approvals.decide(ApprovalDecision::Deny) {
+                    Some((request, _)) => app.push_log(format!(
+                        "Denied \"{}\". It was not sent to Studio.",
+                        sanitize_for_terminal(&request.tool)
+                    )),
+                    None => app.push_log("No tool call is waiting for approval.".to_owned()),
+                },
+                AppAction::CopyDetail => {
+                    let text = match &app.popup {
+                        Some(Popup::Approval(popup)) => Some(popup.view.copy_text.clone()),
+                        Some(Popup::LogDetail(view)) => Some(view.copy_text.clone()),
+                        _ => None,
+                    };
+                    match text {
+                        Some(text) => match clipboard.copy(&text) {
+                            Ok(()) => app.push_log("Details copied to clipboard.".to_owned()),
+                            Err(err) => app.push_log(format!("Copy failed: {err}")),
+                        },
+                        None => app.push_log("Nothing to copy.".to_owned()),
+                    }
+                }
+                AppAction::BackFromDetail | AppAction::OpenLogEntry(_) => {}
+                AppAction::CycleRule(tool) => {
+                    let result = match rules.lock() {
+                        Ok(mut store) => store.cycle_rule(&tool),
+                        Err(_) => Err("the rules lock is unavailable".to_owned()),
+                    };
+                    match result {
+                        Ok(rule) => {
+                            app.push_log(format!(
+                                "Rule for \"{}\" is now {}.",
+                                sanitize_for_terminal(&tool),
+                                rule.label()
+                            ));
+                        }
+                        Err(error) => {
+                            app.push_log(format!(
+                                "Rule not saved. {}",
+                                sanitize_for_terminal(&error)
+                            ));
+                        }
+                    }
+                    if let Ok(store) = rules.lock() {
+                        app.set_rules(&store);
+                    }
+                }
+                AppAction::SetAllRules(rule) => {
+                    let result = match rules.lock() {
+                        Ok(mut store) => store.set_all(rule),
+                        Err(_) => Err("the rules lock is unavailable".to_owned()),
+                    };
+                    match result {
+                        Ok(()) => app.push_log(format!("All known tools set to {}.", rule.label())),
+                        Err(error) => app.push_log(format!(
+                            "Rules not saved. {}",
+                            sanitize_for_terminal(&error)
+                        )),
+                    }
+                    if let Ok(store) = rules.lock() {
+                        app.set_rules(&store);
+                    }
                 }
                 AppAction::CopyInvite => {
                     let tunnel_now = tunnel_handle.read().await.clone();

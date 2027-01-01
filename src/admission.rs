@@ -84,10 +84,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Validate an agent name from a registration request. The name is
 /// hostile input: it must be non-empty after trimming, at most
 /// `MAX_AGENT_NAME_CHARS` characters, and contain no control
+/// characters, no invisible characters, and no bidirectional formatting
 /// characters anywhere. Returns the trimmed name.
 pub fn validate_agent_name(raw: &str) -> Result<String, String> {
-    if raw.chars().any(|c| c.is_control()) {
-        return Err("agent name must not contain control characters".to_owned());
+    if crate::markup::contains_unsafe(raw) {
+        return Err("agent name must not contain control or invisible characters".to_owned());
     }
     let name = raw.trim();
     if name.is_empty() {
@@ -514,6 +515,34 @@ mod tests {
         ] {
             assert!(validate_agent_name(bad).is_err(), "must reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn agent_name_rules_treat_invisible_and_bidirectional_as_controls() {
+        // Zero width characters, bidi overrides, bidi isolates, a byte
+        // order mark, and C1 controls are rejected the same way a
+        // control character is.
+        for bad in [
+            "agent\u{200b}",
+            "agent\u{200c}agent",
+            "agent\u{200e}name",
+            "agent\u{202e}name",
+            "agent\u{2066}name\u{2069}",
+            "agent\u{feff}",
+            "agent\u{9b}name",
+            "agent\u{200b} name",
+        ] {
+            let error = validate_agent_name(bad).expect_err("must reject");
+            assert!(
+                error.contains("control or invisible characters"),
+                "{error} for {bad:?}"
+            );
+        }
+        // Ordinary punctuation and non ASCII letters are still fine.
+        assert_eq!(
+            validate_agent_name("agent-two \u{2013} ok"),
+            Ok("agent-two \u{2013} ok".to_owned())
+        );
     }
 
     #[test]

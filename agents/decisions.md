@@ -430,3 +430,128 @@ Append only. Each entry: date or phase, decision, why. Include failures.
   fake server on Windows, the typed console accept and deny
   commands, the kick test over a real spawned process, and the
   tunnel probe fingerprint test against the new session auth.
+
+## Phase 4: permissions, approvals, log detail view
+
+- Rules are one small JSON document, `permissions.json` in the data
+  folder: `{"version":1,"rules":{"tool":"allow|ask|deny"}}`. Strict
+  parse. A wrong version, a non-string value, an unknown rule word, a
+  tool name that fails the same hostile-input check as an agent name,
+  or broken JSON makes the whole file corrupt, and a corrupt file is
+  copied to `permissions.json.corrupt` before anything can overwrite
+  it. Missing, unreadable, or corrupt means Ask for every tool. A save
+  that fails also leaves every stored Allow as Ask in `effective()`,
+  so a rule the app cannot keep never takes effect.
+- Tools come from `tools/list` only. Every name Studio sends is
+  registered at Ask the first time it is seen and the file is saved.
+  Nothing about any particular tool is hardcoded, so a tool Studio
+  adds later is a new Ask rule, not a silent allow.
+- The permission check sits in `Bridge::call_tool`, before the gate.
+  Deny answers without contacting Studio and without holding the call
+  slot. Ask waits, then runs the same `CallToolRequestParams` that the
+  popup described: the popup gets a sanitized text copy and the
+  original request is moved into `call_tool_once` untouched, so what
+  runs is what was shown.
+- One waiting approval at a time, matching the one-tool-call-at-a-time
+  rule. A second Ask while one is waiting is rejected and says the
+  call was not sent to Studio. `ApprovalQueue` holds only the pending
+  entry; outcomes reach the popup and the log through Bridge records,
+  so there is no second collection to fall out of sync.
+- The half second input grace period lives in
+  `ApprovalQueue::decide_at`, not in the key handlers, because the TUI
+  and the console both decide approvals and one rule in the queue
+  cannot be bypassed by the other path. `App::approval_ignoring_input`
+  mirrors it so the UI does not flash "ignored".
+- Kick cancels a waiting approval (`ApprovalQueue::cancel_all`) before
+  voiding keys, in the TUI and in console mode. A late Allow then finds
+  nothing to approve and prints or shows that no call is waiting.
+- `ApprovalWaitGuard` cancels the waiting approval when the request
+  future is dropped, which is what happens when the agent's connection
+  goes away mid-wait. Without it a killed curl left an approval that
+  could still be allowed later and run for an agent that was gone. The
+  guard also cancels on `context.ct.cancelled()`.
+- One deadline per Ask call: `TUNNEL_REQUEST_BUDGET` (90 seconds)
+  covers the approval wait and the Studio call together, under
+  Cloudflare's roughly 100 second request limit. `ASK_TIMEOUT_CAP` is
+  60 seconds and is applied once, in `approval::planned_ask`, so the
+  config value, the CLI flag, and the future Settings tab all get the
+  same cap. The wait ends at the ask timeout or the request deadline,
+  whichever is sooner. An approved call that runs out of budget reports
+  that the call was already sent and may still take effect, rather than
+  claiming it did not run.
+- The deadline race and the cancel race both resolve inside the queue:
+  `expire(id)` and `cancel_if(id)` return false if a decision already
+  landed, and the buffered outcome is read from the receiver, so the
+  three possible outcomes cannot overwrite each other.
+- Log history is capped twice, by entry count (500) and by characters
+  (512 KB), and call records are capped at 200. Both drop the oldest.
+  A session left open all day cannot grow memory through the log.
+- Image, audio, and binary resource blocks become a placeholder line in
+  `log_view` and that placeholder is what Copy copies. Raw base64 is
+  never rendered, never logged, and never copied.
+- Text safety is one function, `markup::is_unsafe_char`: C0 controls,
+  DEL, C1 controls, zero width characters, and bidirectional formatting
+  characters are all unsafe and become a visible `?` in every display
+  path, including the detail view and console output. Agent name
+  validation uses the same predicate, so a name that could reorder or
+  hide text on screen is rejected at registration rather than
+  sanitized. The highlighter runs after sanitizing, so no token can
+  carry an unsafe character to the terminal.
+- The Luau highlighter is hand written, about 200 lines, and covers
+  keywords, quoted strings, long `[[ ]]` strings with level brackets,
+  line comments, long comments, numbers, and Roblox globals. It is a
+  tokenizer that never panics on unterminated input: the rest of the
+  text becomes the string or comment token. A highlighting library
+  would have been larger than the feature.
+- The log window is computed from the height actually drawn, and the
+  mouse hit test uses that window (`App::log_window_start`). The first
+  version guessed a fixed 12 line lookback and clicked a different line
+  than the one on screen.
+- Console mode gains `allow` and `denycall` so the approval path is
+  testable without a terminal. No new shortcut was added: a waiting
+  approval still needs a typed or keyed decision in every build.
+
+### Failures this phase
+
+- A long bracket test failed and caught a real lexer bug: the opener
+  scanned for `[` then `=` then `]` instead of `=` then `[`, so
+  `[[x]]` was not recognized as a long string.
+- The approval wait first had its grace period in the console and the
+  TUI key handler separately, which is two rules that can drift. Moved
+  into the queue.
+- Integration tests that had nothing to do with permissions started
+  hanging once Ask existed, because a tool with no allow rule blocks
+  the HTTP response. Tests that expect an immediate result now plant an
+  allow rule at startup, and the two that use an unknown tool (`nope`)
+  go through the approval flow.
+- A wrong-looking unit test expectation in `markup` hid the lexer bug
+  for one iteration because the test had been written to match the
+  buggy output. The expectation was corrected against the language
+  rule, not against the code.
+- The first `wait_for_stdout` rewrite used a cursor local to the call,
+  so a second wait in the same test re-matched lines already consumed
+  and four tests failed every run on duplicate `wants to join` matches.
+  The cursor is per-server state now.
+- Intermittent flake: about three runs in ten failed with one test
+  timing out after 45 seconds waiting for a console line, while the
+  server's own stderr showed the registration pending and repeating.
+  Temporary `eprintln` diagnostics in the watcher and the log task
+  proved the line was never sent, not lost: the console watcher seeded
+  its "previous" seat from `admission.snapshot()` at spawn, so a
+  registration that arrived before the task's first poll was taken as
+  already announced and the `wants to join` line never printed. The
+  watcher now starts from `AgentSeat::Waiting`. This was a phase 3 bug
+  that grew easier to hit as the tests got faster. Verified with ten
+  consecutive integration runs and five consecutive full runs, all
+  green, and the diagnostics were removed.
+- A panic inside an integration test's spawned HTTP thread left the
+  test thread blocked in a receive with no timeout, which blocked the
+  harness and looked like the same console timeout. Replies now go
+  through `receive_reply`, which panics with a label.
+- Unrelated, in the test plumbing: `MAX_CONCURRENT_SERVERS = 4` alone
+  did not fix the flake, but it did keep peak memory down in this 2 GB
+  sandbox, and the per-server line window with a 4096 line cap stops a
+  burst of lines from growing without limit.
+- Raised two tight timings in the integration tests that lost races on
+  this two core machine: the registration timeout test and the tool
+  timeout test both use two seconds now instead of one.

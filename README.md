@@ -3,10 +3,11 @@
 A Windows TUI that bridges a cloud AI agent to Roblox Studio over MCP.
 You approve who gets in.
 
-Status: phase 3. Admission: one admitted agent at a time, admitted
-through an invite and an accept or deny popup. Permission rules
-arrive in later phases. See `agents/master.md` for the full spec and
-`agents/handoff.md` for what works today.
+Status: phase 4. Admission: one admitted agent at a time, admitted
+through an invite and an accept or deny popup. Permissions: every tool
+is Allow, Ask, or Deny by rule, default Ask, and the rules persist.
+Settings arrive in phase 5. See `agents/master.md` for the full spec
+and `agents/handoff.md` for what works today.
 
 ```
 Cloud agent (curl) > Cloudflare quick tunnel > StudioLeash > stdio > Studio MCP
@@ -62,10 +63,74 @@ Options:
 - `--no-tunnel` do not start a tunnel
 - `--no-tui` console mode instead of the TUI (used by tests; prints
   the local URL, the join key, and a local invite, and takes typed
-  `accept`, `deny`, and `kick` commands)
+  `accept`, `deny`, `kick`, `allow`, and `denycall` commands)
 - `--tool-timeout-secs <n>` tool call timeout (default 90)
 - `--register-timeout-secs <n>` registration wait before it denies
   itself (default 60)
+- `--ask-timeout-secs <n>` approval wait before a tool call denies
+  itself (default 60, capped at 60)
+
+## Permissions
+
+Every tool is Allow, Ask, or Deny. Default Ask, including tools
+StudioLeash has never seen. Rules are saved to
+`permissions.json` in the data folder (%LOCALAPPDATA%\StudioLeash on
+Windows, or `STUDIOLEASH_DATA_DIR` when that is set). A missing,
+unreadable, or corrupt rules file means Ask for every tool: it never
+means Allow. A save that fails also stops Allow from taking effect,
+because a rule the app cannot keep is not a rule.
+
+The Permissions tab lists the tools Studio has sent. Up and Down move
+the selection, Left, Right, or Space cycles the selected rule, and S
+sets every known tool at once. A new tool appears the first time
+`tools/list` returns it, at Ask.
+
+A tool with an Ask rule holds the call until you decide:
+
+- The popup shows the exact tool name and arguments that will run, and
+  a countdown. Allow (A) runs that call. Deny (D) refuses it.
+- The request that was shown is the request that runs. It is never
+  re-read from the agent.
+- Input is ignored for the first half second after the popup opens, so
+  a keypress meant for something else cannot approve a call.
+- If nobody decides, the wait times out and the call is denied. It is
+  not retried.
+- Kick cancels a waiting approval. It never runs later, and a late
+  Allow has nothing left to approve.
+- A request whose connection goes away cancels its own approval, so
+  nothing runs for an agent that is already gone.
+
+The approval wait and the Studio call share one 90 second deadline
+under Cloudflare's roughly 100 second request limit. The Ask Timeout is
+capped at 60 seconds, so an approved call always has time left to run
+and finish before the tunnel cuts the connection.
+
+In console mode (`--no-tui`) the typed commands are `allow` and
+`denycall` for a waiting approval, alongside `accept`, `deny`, and
+`kick`. Console mode also ignores input for the first half second of an
+approval, the same as the popup.
+
+## Log and detail view
+
+The Session log keeps the newest 500 lines and at most 512 KB of text,
+so a long session cannot grow memory without limit. Up and Down move
+the selection, Enter opens the selected call in the detail view, which
+shows the full arguments and result with Copy (C) and Back (Esc). The
+approval popup uses the same view.
+
+Tool output that is an image, audio, or a binary resource is shown as a
+placeholder line, such as `[image: image/png data, 1536 bytes, not
+shown]`. Raw base64 is never shown and never copied.
+
+Control characters, DEL, C1 controls, zero width characters, and
+bidirectional formatting characters from the agent or from Studio are
+shown as visible `?` symbols. That applies to tool names, arguments,
+results, log lines, the detail view, and agent names. Registration
+names carrying any of those characters are rejected outright.
+
+Luau in a string argument is highlighted by a small hand written
+highlighter: keywords, quoted strings and long `[[ ]]` strings, line
+and long comments, numbers, and Roblox globals. No highlighting library.
 
 Call it with curl in two steps.
 

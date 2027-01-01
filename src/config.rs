@@ -6,6 +6,10 @@ pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_PORT: u16 = 8765;
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 90;
 pub const DEFAULT_REGISTER_TIMEOUT_SECS: u64 = 60;
+/// Default Ask Timeout: how long the approval popup waits before it
+/// denies. The bridge caps it at `ASK_TIMEOUT_CAP` (60) so the wait and
+/// the Studio call fit inside the tunnel request limit.
+pub const DEFAULT_ASK_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -18,6 +22,7 @@ pub struct Config {
     pub cloudflared_command: Option<String>,
     pub tool_timeout_secs: u64,
     pub register_timeout_secs: u64,
+    pub ask_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -32,6 +37,7 @@ impl Default for Config {
             cloudflared_command: None,
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
             register_timeout_secs: DEFAULT_REGISTER_TIMEOUT_SECS,
+            ask_timeout_secs: DEFAULT_ASK_TIMEOUT_SECS,
         }
     }
 }
@@ -61,6 +67,8 @@ pub enum ConfigError {
     InvalidToolTimeout(String),
     #[error("invalid register timeout: {0}")]
     InvalidRegisterTimeout(String),
+    #[error("invalid ask timeout: {0}")]
+    InvalidAskTimeout(String),
 }
 
 pub const USAGE: &str = "\
@@ -76,6 +84,7 @@ Options:
   --no-tui               Console mode for tests, no TUI
   --tool-timeout-secs <n>  Tool call timeout in seconds (default 90)
   --register-timeout-secs <n>  Registration wait before it denies itself (default 60)
+  --ask-timeout-secs <n>  Wait for an approval before it denies (default 60, capped at 60)
   --help                 Show this help
   --version              Show the version";
 
@@ -147,6 +156,12 @@ impl Config {
                         .parse::<u64>()
                         .map_err(|_| ConfigError::InvalidRegisterTimeout(value.clone()))?;
                 }
+                "--ask-timeout-secs" => {
+                    let value = take_value("--ask-timeout-secs")?;
+                    config.ask_timeout_secs = value
+                        .parse::<u64>()
+                        .map_err(|_| ConfigError::InvalidAskTimeout(value.clone()))?;
+                }
                 other if other.starts_with('-') => {
                     return Err(ConfigError::UnknownArgument(other.to_owned()));
                 }
@@ -185,6 +200,8 @@ mod tests {
         assert_eq!(config.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
         assert_eq!(config.register_timeout_secs, DEFAULT_REGISTER_TIMEOUT_SECS);
         assert_eq!(DEFAULT_REGISTER_TIMEOUT_SECS, 60);
+        assert_eq!(config.ask_timeout_secs, DEFAULT_ASK_TIMEOUT_SECS);
+        assert_eq!(DEFAULT_ASK_TIMEOUT_SECS, 60);
     }
 
     #[test]
@@ -204,6 +221,7 @@ mod tests {
             "--no-tui",
             "--tool-timeout-secs=1",
             "--register-timeout-secs=2",
+            "--ask-timeout-secs=3",
         ]);
         assert_eq!(config.port, 0);
         assert_eq!(config.bind, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
@@ -214,6 +232,7 @@ mod tests {
         assert!(config.no_tui);
         assert_eq!(config.tool_timeout_secs, 1);
         assert_eq!(config.register_timeout_secs, 2);
+        assert_eq!(config.ask_timeout_secs, 3);
     }
 
     #[test]
@@ -245,6 +264,20 @@ mod tests {
             Config::parse(&["--register-timeout-secs".to_owned(), "nope".to_owned()]),
             Err(ConfigError::InvalidRegisterTimeout(_))
         ));
+        assert!(matches!(
+            Config::parse(&["--ask-timeout-secs".to_owned(), "nope".to_owned()]),
+            Err(ConfigError::InvalidAskTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn ask_timeout_is_capped_at_sixty_seconds_where_it_is_used() {
+        // The flag can say a longer number, and the bridge caps it.
+        let config = run(&["--ask-timeout-secs", "600"]);
+        assert_eq!(config.ask_timeout_secs, 600);
+        let planned =
+            crate::approval::planned_ask(std::time::Duration::from_secs(config.ask_timeout_secs));
+        assert_eq!(planned, std::time::Duration::from_secs(60));
     }
 
     #[test]

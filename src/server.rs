@@ -18,8 +18,12 @@ use tokio::sync::{watch, Semaphore};
 use crate::admission::{
     bearer_token, require_session, validate_agent_name, Admission, BeginOutcome, RegisterDecision,
 };
-use crate::bridge::{Bridge, StudioHandle};
+use crate::approval::ApprovalHandle;
+use crate::bridge::{Bridge, BridgeConfig, RulesHandle, StudioHandle};
 use crate::config::Config;
+use crate::log_view::CallRecord;
+use crate::markup::sanitize as studioleash_sanitize;
+use tokio::sync::mpsc;
 
 /// A register body is a name only. Anything larger is not a register
 /// request this server needs to read.
@@ -118,7 +122,10 @@ async fn register(
 
     let wait_started = std::time::Instant::now();
     let (id, mut receiver) = match admission.begin_register(&name, presented.as_deref()) {
-        BeginOutcome::Pending { id, receiver } => (id, receiver),
+        BeginOutcome::Pending { id, receiver } => {
+            tracing::info!(agent = %studioleash_sanitize(&name), "registration waiting for a decision");
+            (id, receiver)
+        }
         BeginOutcome::BadJoinKey => {
             return json_response(
                 StatusCode::UNAUTHORIZED,
@@ -178,26 +185,45 @@ async fn register(
     }
 }
 
+/// Everything the HTTP server needs besides the listener.
+pub struct ServeOptions {
+    pub upstream: StudioHandle,
+    pub admission: Arc<Admission>,
+    pub rules: RulesHandle,
+    pub approvals: ApprovalHandle,
+    /// Where tool call records go for the log detail view.
+    pub records: Option<mpsc::UnboundedSender<CallRecord>>,
+    pub tool_timeout: Duration,
+    /// The Ask wait. Capped inside the bridge, so a long value here can
+    /// never eat the request budget.
+    pub ask_timeout: Duration,
+}
+
 pub async fn serve(
     listener: TcpListener,
-    upstream: StudioHandle,
-    admission: Arc<Admission>,
-    tool_timeout: Duration,
+    options: ServeOptions,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let ServeOptions {
+        upstream,
+        admission,
+        rules,
+        approvals,
+        records,
+        tool_timeout,
+        ask_timeout,
+    } = options;
     // One tool call at a time, across all HTTP requests. Created here so
     // every per-request Bridge shares the same gate.
     let call_gate = Arc::new(Semaphore::new(1));
-    let factory_upstream = upstream.clone();
-    let factory_gate = call_gate.clone();
+    let mut config = BridgeConfig::new(upstream, call_gate, rules, approvals)
+        .with_timeouts(tool_timeout, ask_timeout);
+    if let Some(records) = records {
+        config = config.with_records(records);
+    }
+    let factory_config = config;
     let service = StreamableHttpService::new(
-        move || {
-            Ok(Bridge::with_timeout(
-                factory_upstream.clone(),
-                factory_gate.clone(),
-                tool_timeout,
-            ))
-        },
+        move || Ok(Bridge::new(factory_config.clone())),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
             // Stateless for legacy protocol versions too, not only 2026-07-28.

@@ -1,13 +1,20 @@
 //! TUI shell. Tabs: Session, Permissions, Settings. The tunnel URL is
-//! never rendered. Control characters are shown as visible symbols.
+//! never rendered. Control characters, invisible characters, and
+//! bidirectional formatting characters are shown as visible symbols.
+
+use std::time::{Duration, Instant};
 
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
 use crate::admission::AgentSeat;
+use crate::approval::{countdown_text, input_ignored, PendingApproval};
+use crate::log_view::{CallRecord, DetailView, LogHistory, RecordStore};
+use crate::markup;
+use crate::permissions::{Rule, RuleStore};
 use crate::studio_supervisor::{StudioPhase, StudioStatus};
 use crate::tunnel::{TunnelPhase, TunnelStatus};
 
@@ -36,12 +43,37 @@ impl Tab {
     }
 }
 
+/// The approval popup. `opened_at` is when the popup appeared, so its
+/// first half second of input is ignored and a stray keypress cannot
+/// approve a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalPopup {
+    pub request: PendingApproval,
+    pub opened_at: Instant,
+    pub view: DetailView,
+    /// Last countdown shown, so a ticking clock only redraws when the
+    /// second changes.
+    pub shown_countdown: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
-    CloudflaredMissing { detail: String },
-    LocateCloudflared { input: String, error: String },
-    TunnelAlert { message: String },
-    AdmissionPending { name: String },
+    CloudflaredMissing {
+        detail: String,
+    },
+    LocateCloudflared {
+        input: String,
+        error: String,
+    },
+    TunnelAlert {
+        message: String,
+    },
+    AdmissionPending {
+        name: String,
+    },
+    Approval(ApprovalPopup),
+    /// A log entry opened in the detail view, with Copy and Back.
+    LogDetail(DetailView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +88,20 @@ pub enum AppAction {
     LocateSubmit(String),
     AcceptAgent,
     DenyAgent,
+    ApproveCall,
+    DenyCall,
+    CopyDetail,
+    BackFromDetail,
+    CycleRule(String),
+    SetAllRules(Rule),
+    OpenLogEntry(u64),
+}
+
+/// One row on the Permissions tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRow {
+    pub tool: String,
+    pub rule: Rule,
 }
 
 pub struct App {
@@ -63,17 +109,30 @@ pub struct App {
     pub studio: StudioStatus,
     pub tunnel: TunnelStatus,
     pub agent: AgentSeat,
-    pub log_lines: Vec<String>,
-    pub log_scroll: usize,
+    pub log: LogHistory,
+    pub records: RecordStore,
+    /// Absolute index of the selected log line, when the selection is
+    /// not following the newest line.
+    pub log_selected: Option<usize>,
+    pub log_follow: bool,
     pub popup: Option<Popup>,
     pub should_quit: bool,
     pub dirty: bool,
     pub app_version: String,
     pub cloudflared_path: String,
     pub cloudflared_version: String,
+    pub permission_rows: Vec<PermissionRow>,
+    pub permission_selected: usize,
+    /// Line about the rules file: missing, corrupt, or unsaved.
+    pub permission_note: Option<String>,
     pub tab_area: Rect,
     pub button_areas: Vec<(Rect, AppAction)>,
     pub log_area: Rect,
+    /// Absolute index of the first log line drawn, so a mouse click maps
+    /// to the line a person actually sees.
+    pub log_window_start: usize,
+    pub permission_rows_area: Rect,
+    pub permission_all_area: Rect,
 }
 
 impl App {
@@ -83,29 +142,64 @@ impl App {
             studio: StudioStatus::starting(),
             tunnel: TunnelStatus::off(),
             agent: AgentSeat::Waiting,
-            log_lines: Vec::new(),
-            log_scroll: 0,
+            log: LogHistory::new(),
+            records: RecordStore::new(),
+            log_selected: None,
+            log_follow: true,
             popup: None,
             should_quit: false,
             dirty: true,
             app_version,
             cloudflared_path: "not found".to_owned(),
             cloudflared_version: "unknown".to_owned(),
+            permission_rows: Vec::new(),
+            permission_selected: 0,
+            permission_note: None,
             tab_area: Rect::default(),
             button_areas: Vec::new(),
             log_area: Rect::default(),
+            log_window_start: 0,
+            permission_rows_area: Rect::default(),
+            permission_all_area: Rect::default(),
         }
     }
 
+    /// Add a plain log line. Terminal-safe before it is stored.
     pub fn push_log(&mut self, line: String) {
-        let clean = sanitize_for_terminal(&line);
-        self.log_lines.push(clean);
-        if self.log_lines.len() > 500 {
-            let excess = self.log_lines.len() - 500;
-            self.log_lines.drain(0..excess);
-        }
-        self.log_scroll = self.log_lines.len().saturating_sub(1);
+        self.log.push(line, None);
         self.dirty = true;
+    }
+
+    /// Add a tool call to the log and the detail store, together.
+    pub fn push_call(&mut self, record: CallRecord) {
+        let summary = record.summary.clone();
+        let id = self.records.push(record);
+        self.log.push(summary, Some(id));
+        self.dirty = true;
+    }
+
+    /// Refresh the Permissions tab from the rules store.
+    pub fn set_rules(&mut self, store: &RuleStore) {
+        let rows: Vec<PermissionRow> = store
+            .tools()
+            .into_iter()
+            .map(|(tool, rule)| PermissionRow { tool, rule })
+            .collect();
+        let note = match (store.file_state(), store.error()) {
+            (_, Some(error)) => Some(error.to_owned()),
+            (crate::permissions::FileState::Missing, None) => Some(
+                "No rules file yet. New tools start at Ask. Save a rule to keep it.".to_owned(),
+            ),
+            _ => None,
+        };
+        if rows != self.permission_rows || note != self.permission_note {
+            self.permission_rows = rows;
+            self.permission_note = note;
+            if self.permission_selected >= self.permission_rows.len() {
+                self.permission_selected = self.permission_rows.len().saturating_sub(1);
+            }
+            self.dirty = true;
+        }
     }
 
     pub fn set_studio(&mut self, status: StudioStatus) {
@@ -125,7 +219,8 @@ impl App {
     /// Sync the agent seat from admission. A pending registration
     /// opens the admission popup as soon as no other popup is in the
     /// way. When the seat is no longer pending (decided, timed out,
-    /// or kicked) an admission popup closes itself.
+    /// or kicked) an admission popup closes itself. A waiting approval
+    /// closes itself the same way when kick cancels it.
     pub fn set_agent(&mut self, seat: AgentSeat) {
         if self.agent != seat {
             self.agent = seat;
@@ -147,27 +242,124 @@ impl App {
         }
     }
 
+    /// Sync the waiting approval from the approval queue. A new request
+    /// opens the popup with the request text it will actually run.
+    pub fn set_approval(&mut self, waiting: Option<(PendingApproval, Duration)>) {
+        match waiting {
+            Some((request, remaining)) => {
+                let already_shown = matches!(
+                    &self.popup,
+                    Some(Popup::Approval(popup)) if popup.request.id == request.id
+                );
+                // A waiting approval opens the popup as soon as no other
+                // popup is in the way. Another popup on top does not
+                // lose the request: the next sync opens it.
+                if self.popup.is_some() && !already_shown {
+                    return;
+                }
+                if !already_shown {
+                    let countdown = countdown_text(remaining);
+                    let view = DetailView::for_approval(
+                        &request.tool,
+                        &request.arguments,
+                        &countdown,
+                        "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens.",
+                    );
+                    self.popup = Some(Popup::Approval(ApprovalPopup {
+                        request,
+                        opened_at: Instant::now(),
+                        view,
+                        shown_countdown: countdown,
+                    }));
+                    self.dirty = true;
+                } else if let Some(Popup::Approval(popup)) = &mut self.popup {
+                    // Tick the countdown, redrawing only when the shown
+                    // second changes.
+                    let countdown = countdown_text(remaining);
+                    if countdown != popup.shown_countdown {
+                        popup.shown_countdown = countdown.clone();
+                        let note = "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens.";
+                        popup.view = DetailView::for_approval(
+                            &popup.request.tool,
+                            &popup.request.arguments,
+                            &countdown,
+                            note,
+                        );
+                        self.dirty = true;
+                    }
+                }
+            }
+            None => {
+                if matches!(self.popup, Some(Popup::Approval(_))) {
+                    self.popup = None;
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// True while the approval popup is still ignoring input.
+    pub fn approval_ignoring_input(&self, now: Instant) -> bool {
+        match &self.popup {
+            Some(Popup::Approval(popup)) => input_ignored(popup.opened_at, now),
+            _ => false,
+        }
+    }
+
     pub fn switch_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.dirty = true;
     }
 
+    /// Move the log selection. The selection follows the newest line
+    /// until the user moves it, and clamps to what is still stored.
     pub fn scroll_log(&mut self, delta: i32) {
-        let max = self.log_lines.len().saturating_sub(1);
-        let next = (self.log_scroll as i32 + delta).clamp(0, max as i32) as usize;
-        if next != self.log_scroll {
-            self.log_scroll = next;
+        let Some(last) = self.log.last_index() else {
+            return;
+        };
+        let first = self.log.first_index();
+        let current = self.selected_log_index().unwrap_or(last);
+        let next = (current as i64 + i64::from(delta)).clamp(first as i64, last as i64) as usize;
+        self.log_follow = next == last;
+        self.log_selected = if self.log_follow { None } else { Some(next) };
+        self.dirty = true;
+    }
+
+    /// The selected log line, clamped into the stored range.
+    pub fn selected_log_index(&self) -> Option<usize> {
+        let last = self.log.last_index()?;
+        if self.log_follow {
+            return Some(last);
+        }
+        let first = self.log.first_index();
+        Some(self.log_selected.unwrap_or(last).clamp(first, last))
+    }
+
+    /// Move the Permissions tab selection.
+    pub fn move_permission_selection(&mut self, delta: i32) {
+        if self.permission_rows.is_empty() {
+            return;
+        }
+        let max = self.permission_rows.len() - 1;
+        let next = (self.permission_selected as i32 + delta).clamp(0, max as i32) as usize;
+        if next != self.permission_selected {
+            self.permission_selected = next;
             self.dirty = true;
         }
     }
+
+    /// The tool whose rule a key press would change, if any.
+    pub fn selected_tool(&self) -> Option<String> {
+        self.permission_rows
+            .get(self.permission_selected)
+            .map(|row| row.tool.clone())
+    }
 }
 
-/// Replace control characters with a visible symbol. Never send them
-/// to the terminal.
+/// Replace every character the terminal could act on or that is
+/// invisible, including in agent names. Never returns one raw.
 pub fn sanitize_for_terminal(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    markup::sanitize(text)
 }
 
 pub fn studio_word(phase: &StudioPhase) -> (&'static str, Color) {
@@ -188,8 +380,16 @@ pub fn tunnel_word(phase: &TunnelPhase) -> (&'static str, Color) {
     }
 }
 
+pub fn rule_word(rule: Rule) -> (&'static str, Color) {
+    match rule {
+        Rule::Allow => ("Allow", Color::Green),
+        Rule::Ask => ("Ask", Color::Yellow),
+        Rule::Deny => ("Deny", Color::Red),
+    }
+}
+
 /// The Agent status line: always a word plus a colour, and the name
-/// sanitized even though admission already rejects control characters.
+/// sanitized even though admission already rejects unsafe characters.
 pub fn agent_line(seat: &AgentSeat) -> Line<'static> {
     match seat {
         AgentSeat::Waiting => Line::from(vec![
@@ -253,8 +453,10 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                 }
                 KeyCode::Char(c) => {
                     if let Some(Popup::LocateCloudflared { input, .. }) = &mut app.popup {
-                        input.push(c);
-                        app.dirty = true;
+                        if !markup::is_unsafe_char(c) {
+                            input.push(c);
+                            app.dirty = true;
+                        }
                     }
                     return None;
                 }
@@ -274,6 +476,69 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
                     return Some(AppAction::DenyAgent);
+                }
+                _ => return None,
+            },
+            Popup::Approval(popup) => {
+                // The popup ignores input for its first half second, so
+                // a keypress meant for something else cannot approve.
+                if input_ignored(popup.opened_at, Instant::now()) {
+                    return None;
+                }
+                match code {
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        return Some(AppAction::ApproveCall);
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
+                        return Some(AppAction::DenyCall);
+                    }
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        return Some(AppAction::CopyDetail);
+                    }
+                    KeyCode::Up => {
+                        if let Some(Popup::Approval(popup)) = &mut app.popup {
+                            popup.view.scroll_by(-1);
+                            app.dirty = true;
+                        }
+                        return None;
+                    }
+                    KeyCode::Down => {
+                        if let Some(Popup::Approval(popup)) = &mut app.popup {
+                            popup.view.scroll_by(1);
+                            app.dirty = true;
+                        }
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+            Popup::LogDetail(_) => match code {
+                KeyCode::Esc | KeyCode::Backspace => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::BackFromDetail);
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    return Some(AppAction::CopyDetail);
+                }
+                KeyCode::Up => {
+                    if let Some(Popup::LogDetail(view)) = &mut app.popup {
+                        view.scroll_by(-1);
+                        app.dirty = true;
+                    }
+                    return None;
+                }
+                KeyCode::Down => {
+                    if let Some(Popup::LogDetail(view)) = &mut app.popup {
+                        view.scroll_by(1);
+                        app.dirty = true;
+                    }
+                    return None;
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::BackFromDetail);
                 }
                 _ => return None,
             },
@@ -298,12 +563,27 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
         }
         KeyCode::Char('q') | KeyCode::Char('Q') => Some(AppAction::Quit),
         KeyCode::Char('r') | KeyCode::Char('R') => Some(AppAction::RetryStudio),
+        KeyCode::Enter => {
+            if app.tab == Tab::Session {
+                open_selected_log(app)
+            } else {
+                None
+            }
+        }
         KeyCode::Up => {
-            app.scroll_log(-1);
+            if app.tab == Tab::Permissions {
+                app.move_permission_selection(-1);
+            } else {
+                app.scroll_log(-1);
+            }
             None
         }
         KeyCode::Down => {
-            app.scroll_log(1);
+            if app.tab == Tab::Permissions {
+                app.move_permission_selection(1);
+            } else {
+                app.scroll_log(1);
+            }
             None
         }
         KeyCode::PageUp => {
@@ -314,7 +594,49 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
             app.scroll_log(10);
             None
         }
+        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
+            if app.tab == Tab::Permissions {
+                cycle_selected_rule(app)
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            if app.tab == Tab::Permissions {
+                Some(AppAction::SetAllRules(Rule::next_set_all(app)))
+            } else {
+                None
+            }
+        }
         _ => None,
+    }
+}
+
+fn cycle_selected_rule(app: &App) -> Option<AppAction> {
+    app.selected_tool().map(AppAction::CycleRule)
+}
+
+/// Open the selected log entry in the detail view, when it has a call
+/// behind it. Plain lines open nothing.
+fn open_selected_log(app: &mut App) -> Option<AppAction> {
+    let index = app.selected_log_index()?;
+    let entry = app.log.get(index)?;
+    let call = entry.call?;
+    let record = app.records.get(call)?.clone();
+    let view = DetailView::for_call(&record, &record.summary);
+    app.popup = Some(Popup::LogDetail(view));
+    app.dirty = true;
+    Some(AppAction::OpenLogEntry(call))
+}
+
+impl Rule {
+    /// The rule Set All would apply: the one after the rule of the
+    /// selected row, so repeated presses walk the three values.
+    fn next_set_all(app: &App) -> Rule {
+        app.permission_rows
+            .first()
+            .map(|row| row.rule.next())
+            .unwrap_or(Rule::Allow)
     }
 }
 
@@ -335,6 +657,38 @@ pub fn on_mouse(app: &mut App, event: crossterm::event::MouseEvent) -> Option<Ap
                     _ => Tab::Settings,
                 };
                 app.switch_tab(tab);
+                return None;
+            }
+            if app.tab == Tab::Permissions {
+                if rect_contains(app.permission_all_area, column, row) {
+                    return Some(AppAction::SetAllRules(Rule::next_set_all(app)));
+                }
+                if rect_contains(app.permission_rows_area, column, row) {
+                    let offset = (row - app.permission_rows_area.y) as usize;
+                    if offset < app.permission_rows.len() {
+                        app.permission_selected = offset;
+                        app.dirty = true;
+                        return cycle_selected_rule(app);
+                    }
+                }
+                return None;
+            }
+            if app.tab == Tab::Session && rect_contains(app.log_area, column, row) {
+                // Row 0 is the top border, so the first text line is 1.
+                let offset = (row.saturating_sub(app.log_area.y + 1)) as i64;
+                let want = app.log_window_start as i64 + offset;
+                let last = app.log.last_index().unwrap_or(0) as i64;
+                let first = app.log.first_index() as i64;
+                if want >= first && want <= last {
+                    app.log_follow = want as usize == last as usize;
+                    app.log_selected = if app.log_follow {
+                        None
+                    } else {
+                        Some(want as usize)
+                    };
+                    app.dirty = true;
+                    return open_selected_log(app);
+                }
                 return None;
             }
             for (area, action) in &app.button_areas {
@@ -382,12 +736,12 @@ pub fn render(app: &mut App, frame: &mut Frame) {
 
     match app.tab {
         Tab::Session => render_session(app, frame, chunks[1]),
-        Tab::Permissions => render_permissions(frame, chunks[1]),
+        Tab::Permissions => render_permissions(app, frame, chunks[1]),
         Tab::Settings => render_settings(app, frame, chunks[1]),
     }
 
     let footer = Paragraph::new(
-        "Tab switch  1/2/3 tabs  R retry Studio  A/D agent popup  Q quit  Up/Down log",
+        "Tab switch  1/2/3 tabs  Up/Down select  Enter open  Left/Right or Space cycle rule  S set all  A allow D deny in popups  C copy  Esc back  Q quit",
     )
     .block(Block::default().borders(Borders::ALL).title("Keys"))
     .alignment(Alignment::Center);
@@ -452,25 +806,122 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
     }
 
     app.log_area = chunks[2];
+    let selected = app.selected_log_index();
+    // Draw a window of lines that ends at the selection, so the newest
+    // line is always visible and the window is what a click maps to.
+    let height = chunks[2].height.saturating_sub(2).max(1) as usize;
+    let first_index = app.log.first_index();
+    let window_start = selected
+        .map(|selected| selected.saturating_sub(height - 1).max(first_index))
+        .unwrap_or(first_index);
+    app.log_window_start = window_start;
     let visible: Vec<Line> = app
-        .log_lines
-        .iter()
-        .skip(app.log_scroll)
-        .map(|line| Line::from(line.clone()))
+        .log
+        .entries()
+        .skip(window_start.saturating_sub(first_index))
+        .take(height)
+        .map(|(index, entry)| {
+            let text = if Some(index) == selected {
+                format!("> {}", entry.text)
+            } else {
+                format!("  {}", entry.text)
+            };
+            if Some(index) == selected {
+                Line::from(Span::styled(text, Style::default().fg(Color::Cyan)))
+            } else {
+                Line::from(Span::raw(text))
+            }
+        })
         .collect();
     let log = Paragraph::new(visible)
-        .block(Block::default().borders(Borders::ALL).title("Log"))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Log (Up/Down select, Enter open)"),
+        )
         .wrap(Wrap { trim: false });
     frame.render_widget(log, chunks[2]);
 }
 
-fn render_permissions(frame: &mut Frame, area: Rect) {
-    let text = Paragraph::new(
-        "Permission rules arrive in phase 4.\nTools will appear here as Studio sends them.",
-    )
-    .block(Block::default().borders(Borders::ALL).title("Permissions"))
-    .wrap(Wrap { trim: true });
-    frame.render_widget(text, area);
+fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    let all_rule = Rule::next_set_all(app);
+    let all_area = chunks[2];
+    app.permission_all_area = all_area;
+    let all_label = format!("Set all known tools to {} (S)", all_rule.label());
+    frame.render_widget(
+        Paragraph::new(all_label)
+            .block(Block::default().borders(Borders::ALL))
+            .alignment(Alignment::Center),
+        all_area,
+    );
+
+    if app.permission_rows.is_empty() {
+        app.permission_rows_area = Rect::default();
+        let text = "No tools yet. Tools appear here as Studio sends them, and each starts at Ask.";
+        let hint = app
+            .permission_note
+            .clone()
+            .unwrap_or_else(|| "No rules file yet.".to_owned());
+        let widget = Paragraph::new(format!(
+            "{}\n\n{}",
+            sanitize_for_terminal(text),
+            sanitize_for_terminal(&hint)
+        ))
+        .block(Block::default().borders(Borders::ALL).title("Permissions"))
+        .wrap(Wrap { trim: true });
+        frame.render_widget(widget, chunks[1]);
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(chunks[1]);
+    app.permission_rows_area = rows[1];
+
+    let note = match &app.permission_note {
+        Some(note) => sanitize_for_terminal(note),
+        None => {
+            "Click or press Left/Right to cycle a rule. Rules are saved as you set them.".to_owned()
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(note)
+            .block(Block::default().borders(Borders::ALL).title("Rules"))
+            .wrap(Wrap { trim: true }),
+        rows[0],
+    );
+
+    let lines: Vec<Line> = app
+        .permission_rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let (word, color) = rule_word(row.rule);
+            let marker = if index == app.permission_selected {
+                "> "
+            } else {
+                "  "
+            };
+            Line::from(vec![
+                Span::raw(format!("{marker}{} ", sanitize_for_terminal(&row.tool))),
+                Span::styled(word, Style::default().fg(color)),
+            ])
+        })
+        .collect();
+    let list = Paragraph::new(lines)
+        .block(Block::default().borders(Borders::ALL).title("Tools"))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(list, rows[1]);
 }
 
 fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
@@ -488,23 +939,59 @@ fn popup_area(area: Rect) -> Rect {
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(30),
-            Constraint::Percentage(40),
-            Constraint::Percentage(30),
+            Constraint::Percentage(15),
+            Constraint::Percentage(70),
+            Constraint::Percentage(15),
         ])
         .split(area);
     let horizontal = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(20),
-            Constraint::Percentage(60),
-            Constraint::Percentage(20),
+            Constraint::Percentage(10),
+            Constraint::Percentage(80),
+            Constraint::Percentage(10),
         ])
         .split(vertical[1]);
     horizontal[1]
 }
 
+fn render_detail_view(frame: &mut Frame, area: Rect, view: &DetailView) {
+    let rect = popup_area(area);
+    let footer = if view.approval {
+        "A allow  D deny  C copy  Up/Down scroll"
+    } else {
+        "C copy  Esc back  Up/Down scroll"
+    };
+    let mut text = view.visible();
+    text.push(Line::from(""));
+    text.push(Line::from(Span::styled(
+        footer.to_owned(),
+        Style::default().fg(Color::Yellow),
+    )));
+    let widget = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(view.title.clone())
+                .style(Style::default().fg(Color::Yellow)),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, rect);
+    frame.render_widget(widget, rect);
+}
+
 fn render_popup(frame: &mut Frame, area: Rect, popup: &Popup) {
+    match popup {
+        Popup::Approval(approval) => {
+            render_detail_view(frame, area, &approval.view);
+            return;
+        }
+        Popup::LogDetail(view) => {
+            render_detail_view(frame, area, view);
+            return;
+        }
+        _ => {}
+    }
     let rect = popup_area(area);
     let (title, body) = match popup {
         Popup::CloudflaredMissing { detail } => (
@@ -533,6 +1020,7 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &Popup) {
                 sanitize_for_terminal(name)
             ),
         ),
+        Popup::Approval(_) | Popup::LogDetail(_) => return,
     };
     let widget = Paragraph::new(body)
         .block(
@@ -544,19 +1032,61 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &Popup) {
         .wrap(Wrap { trim: true });
     frame.render_widget(Clear, rect);
     frame.render_widget(widget, rect);
-    let _ = Modifier::BOLD;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::{ApprovalDecision, ApprovalOutcome, ApprovalQueue, ASK_TIMEOUT_CAP};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
+    fn approval_request(id: u64) -> PendingApproval {
+        PendingApproval {
+            id,
+            tool: "execute_luau".to_owned(),
+            arguments: vec![
+                "{".to_owned(),
+                "  \"code\": \"print('hi')\"".to_owned(),
+                "}".to_owned(),
+            ],
+            timeout_secs: 60,
+        }
+    }
+
+    fn draw(app: &mut App) -> String {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(app, frame)).expect("draw");
+        format!("{}", terminal.backend())
+    }
+
     #[test]
-    fn sanitize_replaces_control_characters() {
+    fn sanitize_replaces_control_and_invisible_characters() {
         assert_eq!(sanitize_for_terminal("a\nb\tc"), "a?b?c");
         assert_eq!(sanitize_for_terminal("plain"), "plain");
+        assert_eq!(sanitize_for_terminal("a\u{202e}b"), "a?b");
+        assert_eq!(sanitize_for_terminal("a\u{200b}b"), "a?b");
+    }
+
+    #[test]
+    fn agent_names_are_sanitized_in_the_status_line() {
+        let line = agent_line(&AgentSeat::Admitted("evil\u{202e}name".to_owned()));
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(text.contains("evil?name"), "{text:?}");
+
+        let line = agent_line(&AgentSeat::Pending("bad\u{200b}name".to_owned()));
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(!text.contains('\u{200b}'), "{text:?}");
     }
 
     #[test]
@@ -569,6 +1099,9 @@ mod tests {
         );
         assert_eq!(tunnel_word(&TunnelPhase::Up), ("Up", Color::Green));
         assert_eq!(tunnel_word(&TunnelPhase::Down), ("Down", Color::Red));
+        assert_eq!(rule_word(Rule::Allow), ("Allow", Color::Green));
+        assert_eq!(rule_word(Rule::Ask), ("Ask", Color::Yellow));
+        assert_eq!(rule_word(Rule::Deny), ("Deny", Color::Red));
     }
 
     #[test]
@@ -595,12 +1128,7 @@ mod tests {
         app.tunnel.detail = "Tunnel up.".to_owned();
         app.tunnel.url = Some("https://secret.trycloudflare.com".to_owned());
         app.push_log("hello log".to_owned());
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal
-            .draw(|frame| render(&mut app, frame))
-            .expect("draw");
-        let text = format!("{}", terminal.backend());
+        let text = draw(&mut app);
         assert!(text.contains("Studio"), "{text}");
         assert!(text.contains("Up"), "{text}");
         assert!(text.contains("Tunnel"), "{text}");
@@ -657,12 +1185,7 @@ mod tests {
     fn admitted_and_pending_names_render_sanitized() {
         let mut app = App::new("0.1.0".to_owned());
         app.set_agent(AgentSeat::Pending("bad\nname".to_owned()));
-        let backend = TestBackend::new(80, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal
-            .draw(|frame| render(&mut app, frame))
-            .expect("draw");
-        let text = format!("{}", terminal.backend());
+        let text = draw(&mut app);
         assert!(text.contains("bad?name"), "{text}");
         assert!(text.contains("Accept (A)"), "{text}");
         assert!(text.contains("Deny (D)"), "{text}");
@@ -673,5 +1196,226 @@ mod tests {
         assert_eq!(Tab::Permissions.title(), "Permissions");
         assert_eq!(Tab::Session.title(), "Session");
         assert_eq!(Tab::Settings.title(), "Settings");
+    }
+
+    #[test]
+    fn approval_popup_ignores_input_for_its_first_half_second() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_approval(Some((approval_request(1), Duration::from_secs(60))));
+        assert!(matches!(app.popup, Some(Popup::Approval(_))));
+        assert!(app.approval_ignoring_input(Instant::now()));
+
+        // A stray keypress in the first half second decides nothing and
+        // does not close the popup.
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Char('a')), None);
+        assert!(matches!(app.popup, Some(Popup::Approval(_))));
+
+        // Once the grace period is over the same key approves.
+        let opened_at = match &app.popup {
+            Some(Popup::Approval(popup)) => popup.opened_at,
+            _ => panic!("approval popup"),
+        };
+        let _ = opened_at;
+        if let Some(Popup::Approval(popup)) = &mut app.popup {
+            popup.opened_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('a')),
+            Some(AppAction::ApproveCall)
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('d')),
+            Some(AppAction::DenyCall)
+        );
+    }
+
+    #[test]
+    fn approval_popup_shows_arguments_and_a_countdown() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_approval(Some((approval_request(1), Duration::from_secs(60))));
+        let text = draw(&mut app);
+        assert!(text.contains("execute_luau asks for permission"), "{text}");
+        assert!(text.contains("60s"), "{text}");
+        assert!(text.contains("print('hi')"), "{text}");
+        assert!(text.contains("Allow (A)"), "{text}");
+        assert!(text.contains("Deny (D)"), "{text}");
+
+        // The countdown ticks without replacing the popup, and the
+        // request te id stays the same.
+        app.set_approval(Some((approval_request(1), Duration::from_secs(59))));
+        let text = draw(&mut app);
+        assert!(text.contains("59s"), "{text}");
+        let id = match &app.popup {
+            Some(Popup::Approval(popup)) => popup.request.id,
+            _ => panic!("approval popup"),
+        };
+        assert_eq!(id, 1);
+    }
+
+    #[test]
+    fn approval_popup_closes_when_the_wait_ends() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_approval(Some((approval_request(1), Duration::from_secs(60))));
+        app.set_approval(None);
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn approval_timeout_is_capped_at_sixty_seconds() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_approval(Some((approval_request(1), ASK_TIMEOUT_CAP)));
+        let text = draw(&mut app);
+        assert!(text.contains("Denies itself in 60s"), "{text}");
+    }
+
+    #[test]
+    fn permissions_tab_cycles_a_rule_with_the_keyboard() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.tab = Tab::Permissions;
+        app.permission_rows = vec![
+            PermissionRow {
+                tool: "echo".to_owned(),
+                rule: Rule::Ask,
+            },
+            PermissionRow {
+                tool: "execute_luau".to_owned(),
+                rule: Rule::Deny,
+            },
+        ];
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Right),
+            Some(AppAction::CycleRule("echo".to_owned()))
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char(' ')),
+            Some(AppAction::CycleRule("echo".to_owned()))
+        );
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Down), None);
+        assert_eq!(app.permission_selected, 1);
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Left),
+            Some(AppAction::CycleRule("execute_luau".to_owned()))
+        );
+        // Set All walks the three rules from whatever the first row is.
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('s')),
+            Some(AppAction::SetAllRules(Rule::Deny))
+        );
+        let text = draw(&mut app);
+        assert!(text.contains("Ask"), "{text}");
+        assert!(text.contains("Deny"), "{text}");
+        assert!(text.contains("echo"), "{text}");
+        assert!(text.contains("execute_luau"), "{text}");
+        assert!(text.contains("Set all known tools to Deny (S)"), "{text}");
+    }
+
+    #[test]
+    fn permissions_tab_shows_the_rules_file_note() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.tab = Tab::Permissions;
+        let path =
+            std::env::temp_dir().join(format!("studioleash-app-rules-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = RuleStore::load(path.clone());
+        store.register_tool("echo");
+        app.set_rules(&store);
+        let text = draw(&mut app);
+        assert!(text.contains("echo"), "{text}");
+        assert!(text.contains("Ask"), "{text}");
+        // Registering a tool saved a file, so the tab shows the normal
+        // hint rather than a missing file note.
+        assert!(!text.contains("Every tool asks"), "{text}");
+        assert!(text.contains("Rules are saved as you set them"), "{text}");
+
+        // A corrupt store shows the note and still says Ask for the
+        // tools it knows about.
+        let corrupt = RuleStore::from_text(path, "{\"rules\": {\"echo\": 3}}");
+        app.set_rules(&corrupt);
+        assert_eq!(corrupt.effective("echo"), Rule::Ask);
+        assert!(corrupt.tools().is_empty());
+        app.permission_rows = vec![PermissionRow {
+            tool: "echo".to_owned(),
+            rule: corrupt.effective("echo"),
+        }];
+        let text = draw(&mut app);
+        assert!(text.contains("Every tool asks"), "{text}");
+        assert!(text.contains("echo Ask"), "{text}");
+        assert!(!text.contains("Allow"), "{text}");
+    }
+
+    #[test]
+    fn selecting_a_log_entry_opens_the_detail_view() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.push_log("StudioLeash started.".to_owned());
+        app.push_call(CallRecord {
+            summary: "execute_luau".to_owned(),
+            tool: "execute_luau".to_owned(),
+            arguments: vec![
+                "{".to_owned(),
+                "  \"code\": \"print(1)\"".to_owned(),
+                "}".to_owned(),
+            ],
+            result: vec!["1".to_owned()],
+            is_error: false,
+            not_sent: false,
+            outcome: "agent to Studio, ok".to_owned(),
+        });
+        // The selection follows the newest line.
+        assert_eq!(app.selected_log_index(), Some(1));
+        // The plain line has no detail behind it.
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Up), None);
+        assert_eq!(app.selected_log_index(), Some(0));
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Enter), None);
+        assert!(app.popup.is_none());
+
+        // The call line opens the detail view with arguments and result.
+        app.scroll_log(1);
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Enter),
+            Some(AppAction::OpenLogEntry(0))
+        );
+        let text = draw(&mut app);
+        assert!(text.contains("Tool: execute_luau"), "{text}");
+        assert!(text.contains("print(1)"), "{text}");
+        assert!(text.contains("Result:"), "{text}");
+        assert!(text.contains("C copy"), "{text}");
+        assert!(text.contains("Esc back"), "{text}");
+
+        // Copy from the detail view, and Back closes it.
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('c')),
+            Some(AppAction::CopyDetail)
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Esc),
+            Some(AppAction::BackFromDetail)
+        );
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_approval_nothing_is_left_to_approve() {
+        // Kick cancels by emptying the queue; the popup closes and a
+        // late decision has nothing to answer.
+        let queue = ApprovalQueue::new();
+        let described = crate::approval::describe_request(
+            &{
+                let mut params = rmcp::model::CallToolRequestParams::new("execute_luau");
+                params.arguments = Some(serde_json::Map::new());
+                params
+            },
+            Duration::from_secs(60),
+        );
+        let crate::approval::AskOutcome::Pending { mut receiver, .. } =
+            queue.begin(described, Duration::from_secs(60))
+        else {
+            panic!("pending");
+        };
+        assert!(queue.cancel().is_some());
+        assert_eq!(
+            receiver.try_recv().expect("outcome"),
+            ApprovalOutcome::Cancelled
+        );
+        assert!(queue.decide(ApprovalDecision::Allow).is_none());
     }
 }
