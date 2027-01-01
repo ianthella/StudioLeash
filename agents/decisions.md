@@ -271,3 +271,9 @@ Append only. Each entry: date or phase, decision, why. Include failures.
   the 90s call limit exceeds Cloudflare's roughly 100s request
   limit, so phase 4 must budget approval wait and call time
   together against the tunnel limit.
+
+- CI verified on Windows: run 53133132190 passed every step (fmt,
+  clippy, tests, release build, artifact upload) on commit
+  eac8aa4. That includes the job guard test dropping a live guard
+  on Windows and surviving, which the old CloseHandle-on-drop
+  would have terminated.
