@@ -24,7 +24,7 @@ impl JobGuard {
             use windows_sys::Win32::System::JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
                 SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -37,7 +37,12 @@ impl JobGuard {
                     ));
                 }
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // Breakaway is allowed only so the updater can start the
+                // new exe outside this job (CREATE_BREAKAWAY_FROM_JOB).
+                // Studio and cloudflared are never started with that flag,
+                // so they still die with the job.
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
                 let ok = SetInformationJobObject(
                     job,
                     JobObjectExtendedLimitInformation,

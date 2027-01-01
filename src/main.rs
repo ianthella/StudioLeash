@@ -6,15 +6,20 @@ use std::time::Duration;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyModifiers};
 use studioleash::admission::{invite_text, Admission, AgentSeat, DecisionOutcome};
-use studioleash::app::{on_key, on_mouse, render, sanitize_for_terminal, App, AppAction, Popup};
+use studioleash::app::{
+    on_key, on_mouse, render, sanitize_for_terminal, App, AppAction, Popup, SettingRow,
+    UpdateStatus,
+};
 use studioleash::approval::{self, ApprovalDecision, ApprovalQueue};
 use studioleash::bridge::{new_studio_handle, RulesHandle, StudioHandle};
 use studioleash::clipboard::{Clipboard, SystemClipboard};
-use studioleash::config::{Config, ParsedArgs, USAGE};
+use studioleash::config::{Config, ParsedArgs, DEFAULT_ASK_TIMEOUT_SECS, USAGE};
 use studioleash::job::JobGuard;
 use studioleash::log_view::{log_timestamp, CallRecord};
 use studioleash::permissions::RuleStore;
+use studioleash::saved_log::SavedLog;
 use studioleash::server;
+use studioleash::settings::{Settings, SettingsStore};
 use studioleash::single_instance::SingleInstanceGuard;
 use studioleash::studio::{default_studio_command, StudioCommand};
 use studioleash::studio_supervisor::{
@@ -25,6 +30,7 @@ use studioleash::tunnel::{
     run_tunnel_supervisor, save_path, verify_cloudflared, ResolvedCloudflared, TunnelHandle,
     TunnelPhase, TunnelStatus,
 };
+use studioleash::updater::{self, Release};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -108,6 +114,7 @@ fn spawn_studio(
     (retry_tx, task)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_tunnel(
     resolved: &ResolvedCloudflared,
     local_url: &str,
@@ -116,6 +123,7 @@ fn spawn_tunnel(
     clipboard: Arc<dyn Clipboard>,
     log: mpsc::Sender<String>,
     shutdown: watch::Receiver<bool>,
+    copy_on_start: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(run_tunnel_supervisor(
         resolved.path.clone(),
@@ -126,6 +134,7 @@ fn spawn_tunnel(
         clipboard,
         log,
         shutdown,
+        copy_on_start,
     ))
 }
 
@@ -361,10 +370,40 @@ async fn finish_task(task: JoinHandle<()>) {
     }
 }
 
+/// Take the one-instance lock. After an update the old process may
+/// still be releasing it, so that case retries for a few seconds.
+fn acquire_instance(after_update: bool) -> anyhow::Result<SingleInstanceGuard> {
+    let attempts = if after_update { 100 } else { 1 };
+    let mut last = None;
+    for attempt in 0..attempts {
+        match SingleInstanceGuard::acquire() {
+            Ok(guard) => return Ok(guard),
+            Err(err) => last = Some(err),
+        }
+        if attempt + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(anyhow::anyhow!(
+        "{}",
+        last.map(|err| err.to_string()).unwrap_or_default()
+    ))
+}
+
 async fn run(config: Config) -> anyhow::Result<()> {
+    // A freshly updated exe waits for the exe it replaces to exit. That
+    // releases the one-instance lock, and the old process's job closes
+    // with it. Then the old `.old` file can be deleted.
+    let current_exe = std::env::current_exe().ok();
+    if let Some(pid) = config.update_wait_pid {
+        updater::wait_for_exit(pid, updater::WAIT_FOR_EXIT);
+    }
+    if let Some(exe) = &current_exe {
+        updater::cleanup_old(exe);
+    }
     // Held for the whole run. Dropping either guard below ends the
     // one-instance lock and, on Windows, the job that kills children.
-    let _instance = SingleInstanceGuard::acquire().map_err(|err| anyhow::anyhow!("{err}"))?;
+    let _instance = acquire_instance(config.update_wait_pid.is_some())?;
     // Held until run returns. On Windows, dropping it closes the job
     // and kills every child still assigned to it.
     let (job_warning, _job_guard) = match JobGuard::create() {
@@ -380,6 +419,13 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let local_url = format!("http://{addr}");
 
     let data_dir = app_data_dir();
+    // The ask timeout comes from Settings. A timeout given on the command
+    // line (anything but the default) wins for that run.
+    let settings_store = SettingsStore::load(&data_dir);
+    let mut config = config;
+    if config.ask_timeout_secs == DEFAULT_ASK_TIMEOUT_SECS {
+        config.ask_timeout_secs = settings_store.settings().ask_timeout_secs;
+    }
     // Permission rules live in the data folder. A missing or corrupt
     // file leaves every rule at Ask, never Allow.
     let rules = Arc::new(std::sync::Mutex::new(RuleStore::load(
@@ -410,6 +456,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             tunnel_resolution,
             &data_dir,
             job_warning,
+            settings_store,
         )
         .await
     } else {
@@ -525,6 +572,7 @@ async fn run_console(
                 clipboard.clone(),
                 log_tx.clone(),
                 shutdown_rx.clone(),
+                true,
             ));
         }
         Some(Err(detail)) => {
@@ -628,6 +676,63 @@ fn spawn_event_thread() -> std::sync::mpsc::Receiver<crossterm::event::Event> {
     rx
 }
 
+/// A release check running on a worker thread, and whether it was a
+/// manual check (Check For Updates).
+type UpdateCheckTask = JoinHandle<Result<Option<Release>, String>>;
+type UpdateInstallTask = JoinHandle<Result<String, String>>;
+
+/// Start a release check on a worker thread. `manual` is true for the
+/// Check For Updates button, so a result of "up to date" is logged.
+fn begin_check(app: &mut App, slot: &mut Option<(UpdateCheckTask, bool)>, manual: bool) {
+    *slot = Some((
+        tokio::task::spawn_blocking(|| updater::check_latest(studioleash::VERSION)),
+        manual,
+    ));
+    app.update_status = UpdateStatus::Checking;
+    app.dirty = true;
+}
+
+/// Install now, or ask first when a live agent session would end.
+fn ask_install(
+    app: &mut App,
+    available: &Option<Release>,
+    install_task: &mut Option<UpdateInstallTask>,
+) {
+    let Some(release) = available else { return };
+    let version = release.version.to_string();
+    if app.live_session() {
+        app.popup = Some(Popup::ConfirmInstall { version });
+        app.dirty = true;
+    } else if install_task.is_none() {
+        // Only the release taken here is installed; the slot keeps the
+        // same Release value for a later confirm.
+        *install_task = Some(spawn_update_install(release.clone()));
+        app.update_status = UpdateStatus::Installing;
+        app.dirty = true;
+    }
+}
+
+fn spawn_update_install(release: Release) -> UpdateInstallTask {
+    tokio::task::spawn_blocking(move || install_release(&release))
+}
+
+/// Download, verify, stage, and swap. Nothing on disk changes until the
+/// SHA-256 matches. The caller starts the new exe after this returns.
+fn install_release(release: &Release) -> Result<String, String> {
+    let exe =
+        std::env::current_exe().map_err(|err| format!("could not find the running exe: {err}"))?;
+    let bytes = updater::download_verified(release)?;
+    let staged = updater::stage(&exe, &bytes)?;
+    updater::swap_in(&exe, &staged)?;
+    Ok(release.version.to_string())
+}
+
+/// Exact secrets to hide from the saved log. Key-shaped text is hidden
+/// by the redactor too.
+fn join_key_secrets(admission: &Admission) -> Vec<String> {
+    admission.join_key_str().into_iter().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     config: &Config,
@@ -640,6 +745,7 @@ async fn run_tui(
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     data_dir: &Path,
     job_warning: Option<String>,
+    mut settings_store: SettingsStore,
 ) -> anyhow::Result<()> {
     // Tracing stays off in TUI mode: its stderr writer would corrupt
     // the alternate screen. Status and log lines go through the log
@@ -675,6 +781,7 @@ async fn run_tui(
     ));
 
     let mut app = App::new(studioleash::VERSION.to_owned());
+    app.set_settings(settings_store.settings(), settings_store.note());
     if let Some(message) = &job_warning {
         app.push_log(format!("Warning: {message}"));
     }
@@ -699,6 +806,7 @@ async fn run_tui(
                 clipboard.clone(),
                 log_tx.clone(),
                 shutdown_rx.clone(),
+                settings_store.settings().copy_invite_on_start,
             ));
         }
         Some(Err(detail)) => {
@@ -721,6 +829,16 @@ async fn run_tui(
     let event_rx = spawn_event_thread();
     let mut install_task: Option<JoinHandle<Result<(PathBuf, String), String>>> = None;
     let mut last_tunnel_url: Option<String> = None;
+    // Updates: a check runs only at startup or from Check For Updates.
+    let mut first_launch_pending = !settings_store.settings().first_launch_done;
+    let mut update_popup_pending = false;
+    let mut update_check_task: Option<(UpdateCheckTask, bool)> = None;
+    let mut update_install_task: Option<UpdateInstallTask> = None;
+    let mut available_release: Option<Release> = None;
+    let saved_log = SavedLog::new(data_dir);
+    if settings_store.settings().first_launch_done && settings_store.settings().auto_update {
+        begin_check(&mut app, &mut update_check_task, false);
+    }
 
     'main_loop: loop {
         if app.should_quit || server_task.is_finished() {
@@ -732,6 +850,100 @@ async fn run_tui(
         }
         while let Ok(record) = record_rx.try_recv() {
             app.push_call(record);
+        }
+        if first_launch_pending && app.popup.is_none() {
+            first_launch_pending = false;
+            app.popup = Some(Popup::FirstLaunch);
+            app.dirty = true;
+        }
+        if update_popup_pending && app.popup.is_none() {
+            update_popup_pending = false;
+            if let Some(release) = &available_release {
+                app.popup = Some(Popup::UpdateAvailable {
+                    version: release.version.to_string(),
+                });
+                app.dirty = true;
+            }
+        }
+        let saved_lines = app.take_saved_lines();
+        if !saved_lines.is_empty() {
+            let secrets = join_key_secrets(&admission);
+            for line in saved_lines {
+                if let Err(err) = saved_log.write_line(&line, &secrets) {
+                    app.set_settings(settings_store.settings(), Some(&err));
+                    break;
+                }
+            }
+        }
+        if update_check_task
+            .as_ref()
+            .is_some_and(|(task, _)| task.is_finished())
+        {
+            let (task, manual) = update_check_task.take().expect("check task present");
+            let outcome = task
+                .await
+                .unwrap_or_else(|err| Err(format!("update check stopped: {err}")));
+            match outcome {
+                Ok(Some(release)) => {
+                    let version = release.version.to_string();
+                    app.push_log(format!("StudioLeash {version} is available."));
+                    app.update_status = UpdateStatus::Available(version.clone());
+                    if app.popup.is_none() {
+                        app.popup = Some(Popup::UpdateAvailable { version });
+                    } else {
+                        update_popup_pending = true;
+                    }
+                    available_release = Some(release);
+                }
+                Ok(None) => {
+                    app.update_status = UpdateStatus::UpToDate;
+                    if manual {
+                        app.push_log("StudioLeash is up to date.".to_owned());
+                    }
+                }
+                Err(reason) => {
+                    app.push_log(format!("Update check failed: {reason}"));
+                    app.update_status = UpdateStatus::Failed(reason);
+                }
+            }
+            app.dirty = true;
+        }
+        if update_install_task
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            let task = update_install_task.take().expect("install task present");
+            let outcome = task
+                .await
+                .unwrap_or_else(|err| Err(format!("update stopped: {err}")));
+            match outcome {
+                Ok(version) => {
+                    let launched = std::env::current_exe()
+                        .map_err(|err| err.to_string())
+                        .and_then(|exe| updater::launch_new(&exe, std::process::id()));
+                    match launched {
+                        Ok(()) => {
+                            app.push_log(format!(
+                                "StudioLeash {version} is installed. It opens after this window closes."
+                            ));
+                            app.should_quit = true;
+                        }
+                        Err(reason) => {
+                            app.push_log(format!(
+                                "Update {version} is installed but did not start: {reason}. Start StudioLeash again."
+                            ));
+                            app.update_status = UpdateStatus::Failed(reason);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    app.push_log(format!(
+                        "Update failed: {reason}. The current version keeps running."
+                    ));
+                    app.update_status = UpdateStatus::Failed(reason);
+                }
+            }
+            app.dirty = true;
         }
         // Sync the rules file and the waiting approval. A change comes
         // from elsewhere (the bridge or the approvals queue), so it is
@@ -783,6 +995,7 @@ async fn run_tui(
                                 clipboard.clone(),
                                 log_tx.clone(),
                                 shutdown_rx.clone(),
+                                settings_store.settings().copy_invite_on_start,
                             ));
                         }
                     }
@@ -1001,6 +1214,7 @@ async fn run_tui(
                                     clipboard.clone(),
                                     log_tx.clone(),
                                     shutdown_rx.clone(),
+                                    settings_store.settings().copy_invite_on_start,
                                 ));
                             }
                         }
@@ -1019,6 +1233,63 @@ async fn run_tui(
                             app.dirty = true;
                         }
                     }
+                }
+                AppAction::FirstLaunchAnswer(on) => {
+                    settings_store.update(|settings| {
+                        settings.first_launch_done = true;
+                        settings.auto_update = on;
+                    });
+                    app.set_settings(settings_store.settings(), settings_store.note());
+                    if on {
+                        begin_check(&mut app, &mut update_check_task, false);
+                    }
+                }
+                AppAction::CheckForUpdates
+                | AppAction::SettingActivate(SettingRow::CheckForUpdates) => {
+                    if update_check_task.is_some() || update_install_task.is_some() {
+                        app.push_log("An update step is already running.".to_owned());
+                    } else if available_release.is_some() {
+                        ask_install(&mut app, &available_release, &mut update_install_task);
+                    } else {
+                        begin_check(&mut app, &mut update_check_task, true);
+                    }
+                }
+                AppAction::InstallUpdate => {
+                    if available_release.is_some() {
+                        ask_install(&mut app, &available_release, &mut update_install_task);
+                    } else {
+                        app.push_log(
+                            "No update is waiting to install. Press Check For Updates first."
+                                .to_owned(),
+                        );
+                    }
+                }
+                AppAction::ConfirmInstall => {
+                    if let Some(release) = available_release.take() {
+                        update_install_task = Some(spawn_update_install(release));
+                        app.update_status = UpdateStatus::Installing;
+                    }
+                }
+                AppAction::SettingActivate(row) => {
+                    match row {
+                        SettingRow::AutoUpdate => {
+                            settings_store.update(|s| s.auto_update = !s.auto_update);
+                        }
+                        SettingRow::AskTimeout => {
+                            settings_store.update(|s| {
+                                s.ask_timeout_secs = Settings::next_ask_timeout(s.ask_timeout_secs);
+                            });
+                        }
+                        SettingRow::SaveLogs => {
+                            settings_store.update(|s| s.save_logs_to_file = !s.save_logs_to_file);
+                        }
+                        SettingRow::CopyInvite => {
+                            settings_store
+                                .update(|s| s.copy_invite_on_start = !s.copy_invite_on_start);
+                        }
+                        SettingRow::CheckForUpdates => {}
+                    }
+                    app.set_settings(settings_store.settings(), settings_store.note());
                 }
                 AppAction::LocateCloudflared | AppAction::DismissPopup => {}
             }

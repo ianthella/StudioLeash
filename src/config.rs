@@ -23,6 +23,9 @@ pub struct Config {
     pub tool_timeout_secs: u64,
     pub register_timeout_secs: u64,
     pub ask_timeout_secs: u64,
+    /// Set only by a freshly updated exe: wait for this process to exit
+    /// before taking the one-instance lock.
+    pub update_wait_pid: Option<u32>,
 }
 
 impl Default for Config {
@@ -38,6 +41,7 @@ impl Default for Config {
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
             register_timeout_secs: DEFAULT_REGISTER_TIMEOUT_SECS,
             ask_timeout_secs: DEFAULT_ASK_TIMEOUT_SECS,
+            update_wait_pid: None,
         }
     }
 }
@@ -69,6 +73,8 @@ pub enum ConfigError {
     InvalidRegisterTimeout(String),
     #[error("invalid ask timeout: {0}")]
     InvalidAskTimeout(String),
+    #[error("invalid update wait pid: {0}")]
+    InvalidWaitPid(String),
 }
 
 pub const USAGE: &str = "\
@@ -161,6 +167,14 @@ impl Config {
                     config.ask_timeout_secs = value
                         .parse::<u64>()
                         .map_err(|_| ConfigError::InvalidAskTimeout(value.clone()))?;
+                }
+                "--update-wait-pid" => {
+                    let value = take_value("--update-wait-pid")?;
+                    config.update_wait_pid = Some(
+                        value
+                            .parse::<u32>()
+                            .map_err(|_| ConfigError::InvalidWaitPid(value.clone()))?,
+                    );
                 }
                 other if other.starts_with('-') => {
                     return Err(ConfigError::UnknownArgument(other.to_owned()));
@@ -298,5 +312,15 @@ mod tests {
                 "{flag} must stay unknown"
             );
         }
+    }
+
+    #[test]
+    fn update_wait_pid_is_parsed_and_checked() {
+        let config = run(&["--update-wait-pid", "4242"]);
+        assert_eq!(config.update_wait_pid, Some(4242));
+        assert!(matches!(
+            Config::parse(&["--update-wait-pid".to_owned(), "soon".to_owned()]),
+            Err(ConfigError::InvalidWaitPid(_))
+        ));
     }
 }

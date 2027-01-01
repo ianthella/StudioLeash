@@ -8,11 +8,14 @@ pub mod job;
 pub mod log_view;
 pub mod markup;
 pub mod permissions;
+pub mod saved_log;
 pub mod server;
+pub mod settings;
 pub mod single_instance;
 pub mod studio;
 pub mod studio_supervisor;
 pub mod tunnel;
+pub mod updater;
 
 pub const NAME: &str = "StudioLeash";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

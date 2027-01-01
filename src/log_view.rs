@@ -884,11 +884,7 @@ mod tests {
         let global = markup::luau_style(markup::LuauKind::Global);
         let closing = rows
             .iter()
-            .find(|row| {
-                row.spans
-                    .iter()
-                    .any(|span| span.content.contains("--]]"))
-            })
+            .find(|row| row.spans.iter().any(|span| span.content.contains("--]]")))
             .expect("closing row");
         let closing_span = closing
             .spans
@@ -917,11 +913,7 @@ mod tests {
         // The line inside the long string is string styled too.
         let inside = rows
             .iter()
-            .find(|row| {
-                row.spans
-                    .iter()
-                    .any(|span| span.content.contains("hello"))
-            })
+            .find(|row| row.spans.iter().any(|span| span.content.contains("hello")))
             .expect("inside row");
         assert!(
             inside.spans.iter().all(|span| span.style == string),

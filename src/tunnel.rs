@@ -292,7 +292,7 @@ fn is_real_url_change(previous: Option<&str>, current: &str) -> bool {
 /// Build an agent with a global timeout, so no HTTP request in this
 /// module can hang forever. The download passes a long budget; the
 /// probe passes a short one.
-fn http_agent(global_timeout: Duration, status_as_error: bool) -> ureq::Agent {
+pub fn http_agent(global_timeout: Duration, status_as_error: bool) -> ureq::Agent {
     ensure_tls_provider();
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -411,7 +411,7 @@ pub fn select_windows_asset(release_json: &serde_json::Value) -> Option<String> 
 /// in a native build that the Windows CI image may not satisfy;
 /// ring builds with the plain C compiler.
 #[allow(deprecated)] // ring has no post-quantum groups; fine for a download
-fn ensure_tls_provider() {
+pub fn ensure_tls_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -499,6 +499,7 @@ pub async fn run_tunnel_supervisor(
     clipboard: Arc<dyn Clipboard>,
     log: tokio::sync::mpsc::Sender<String>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    copy_on_start: bool,
 ) {
     let mut previous_url: Option<String> = None;
     let mut probe_tracker = ProbeTracker::new();
@@ -617,9 +618,10 @@ pub async fn run_tunnel_supervisor(
                                 if first_url {
                                     let _ = log.send("Tunnel up.".to_owned()).await;
                                 }
-                                if first_url || changed {
+                                if changed || (first_url && copy_on_start) {
                                     // First URL: copy the invite
-                                    // automatically. A real change:
+                                    // automatically when the setting
+                                    // allows it. A real change:
                                     // copy the new URL for an agent
                                     // that stays admitted, or a fresh
                                     // invite if nobody has joined yet.

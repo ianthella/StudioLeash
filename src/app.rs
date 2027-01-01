@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
@@ -15,6 +15,7 @@ use crate::approval::{countdown_text, input_ignored, PendingApproval};
 use crate::log_view::{CallRecord, DetailLine, DetailView, LogHistory, RecordStore};
 use crate::markup;
 use crate::permissions::{Rule, RuleStore};
+use crate::settings::Settings;
 use crate::studio_supervisor::{StudioPhase, StudioStatus};
 use crate::tunnel::{TunnelPhase, TunnelStatus};
 
@@ -94,6 +95,58 @@ pub enum Popup {
     Approval(ApprovalPopup),
     /// A log entry opened in the detail view, with Copy and Back.
     LogDetail(DetailView),
+    /// Asked once, on the first ever launch: check for updates?
+    FirstLaunch,
+    /// A newer release exists. Install now (I) or later (L).
+    UpdateAvailable {
+        version: String,
+    },
+    /// Installing would end a live agent session. Ask before doing it.
+    ConfirmInstall {
+        version: String,
+    },
+}
+
+/// Rows on the Settings tab, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingRow {
+    AutoUpdate,
+    AskTimeout,
+    SaveLogs,
+    CopyInvite,
+    CheckForUpdates,
+}
+
+pub const SETTING_ROWS: [SettingRow; 5] = [
+    SettingRow::AutoUpdate,
+    SettingRow::AskTimeout,
+    SettingRow::SaveLogs,
+    SettingRow::CopyInvite,
+    SettingRow::CheckForUpdates,
+];
+
+/// What the updater is doing, for the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Installing,
+    Failed(String),
+}
+
+impl UpdateStatus {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Idle => "not checked this run".to_owned(),
+            Self::Checking => "checking GitHub".to_owned(),
+            Self::UpToDate => "up to date".to_owned(),
+            Self::Available(version) => format!("version {version} is available"),
+            Self::Installing => "installing".to_owned(),
+            Self::Failed(reason) => format!("failed: {reason}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +168,11 @@ pub enum AppAction {
     CycleRule(String),
     SetAllRules(Rule),
     OpenLogEntry(u64),
+    FirstLaunchAnswer(bool),
+    SettingActivate(SettingRow),
+    CheckForUpdates,
+    InstallUpdate,
+    ConfirmInstall,
 }
 
 /// One row on the Permissions tab.
@@ -158,6 +216,15 @@ pub struct App {
     pub log_window_start: usize,
     pub permission_rows_area: Rect,
     pub permission_all_area: Rect,
+    /// Settings as last saved. Kept here so the tab can draw them.
+    pub settings: Settings,
+    /// Line about the settings file: corrupt, or a save that failed.
+    pub settings_note: Option<String>,
+    pub settings_selected: usize,
+    pub update_status: UpdateStatus,
+    /// Log lines waiting to be written to the saved log file. Only
+    /// filled while "Save Logs To File" is on.
+    saved_queue: Vec<String>,
 }
 
 impl App {
@@ -188,11 +255,41 @@ impl App {
             log_window_start: 0,
             permission_rows_area: Rect::default(),
             permission_all_area: Rect::default(),
+            settings: Settings::default(),
+            settings_note: None,
+            settings_selected: 0,
+            update_status: UpdateStatus::Idle,
+            saved_queue: Vec::new(),
         }
+    }
+
+    /// Copy the saved settings into the app. Turning log saving off
+    /// drops any lines still waiting to be written.
+    pub fn set_settings(&mut self, settings: &Settings, note: Option<&str>) {
+        self.settings = settings.clone();
+        self.settings_note = note.map(str::to_owned);
+        if !settings.save_logs_to_file {
+            self.saved_queue.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// Lines to write to the saved log now. Empty unless saving is on.
+    pub fn take_saved_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.saved_queue)
+    }
+
+    /// True while an agent is admitted, so quitting or updating would
+    /// end a session someone is using.
+    pub fn live_session(&self) -> bool {
+        matches!(self.agent, AgentSeat::Admitted(_))
     }
 
     /// Add a plain log line. Terminal-safe before it is stored.
     pub fn push_log(&mut self, line: String) {
+        if self.settings.save_logs_to_file {
+            self.saved_queue.push(line.clone());
+        }
         self.log.push(line, None);
         self.dirty = true;
     }
@@ -200,6 +297,9 @@ impl App {
     /// Add a tool call to the log and the detail store, together.
     pub fn push_call(&mut self, record: CallRecord) {
         let summary = record.summary.clone();
+        if self.settings.save_logs_to_file {
+            self.saved_queue.push(summary.clone());
+        }
         let id = self.records.push(record);
         self.log.push(summary, Some(id));
         self.dirty = true;
@@ -499,6 +599,45 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                 }
                 _ => return None,
             },
+            Popup::FirstLaunch => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::FirstLaunchAnswer(true));
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::FirstLaunchAnswer(false));
+                }
+                _ => return None,
+            },
+            Popup::UpdateAvailable { .. } => match code {
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::InstallUpdate);
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Esc => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::DismissPopup);
+                }
+                _ => return None,
+            },
+            Popup::ConfirmInstall { .. } => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::ConfirmInstall);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    app.popup = None;
+                    app.dirty = true;
+                    return Some(AppAction::DismissPopup);
+                }
+                _ => return None,
+            },
             Popup::TunnelAlert { .. } => match code {
                 KeyCode::Enter | KeyCode::Esc => {
                     app.popup = None;
@@ -564,6 +703,25 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                     return None;
                 }
             },
+        }
+    }
+    if app.tab == Tab::Settings {
+        match code {
+            KeyCode::Up => {
+                app.settings_selected = app.settings_selected.saturating_sub(1);
+                app.dirty = true;
+                return None;
+            }
+            KeyCode::Down => {
+                app.settings_selected = (app.settings_selected + 1).min(SETTING_ROWS.len() - 1);
+                app.dirty = true;
+                return None;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let row = SETTING_ROWS[app.settings_selected.min(SETTING_ROWS.len() - 1)];
+                return Some(AppAction::SettingActivate(row));
+            }
+            _ => {}
         }
     }
     match code {
@@ -1044,11 +1202,71 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
 }
 
 fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
-    let text = format!(
-        "App version: {}\ncloudflared path: {}\ncloudflared version: {}\nSettings arrive in phase 5.",
-        app.app_version, app.cloudflared_path, app.cloudflared_version
-    );
-    let widget = Paragraph::new(text)
+    let on_off = |value: bool| if value { "on" } else { "off" };
+    let row_text = |row: SettingRow| match row {
+        SettingRow::AutoUpdate => format!(
+            "Auto Update: {} (checks at startup)",
+            on_off(app.settings.auto_update)
+        ),
+        SettingRow::AskTimeout => format!(
+            "Ask Timeout: {} seconds (applies at next start)",
+            app.settings.ask_timeout_secs
+        ),
+        SettingRow::SaveLogs => format!(
+            "Save Logs To File: {} (no keys or tunnel URL)",
+            on_off(app.settings.save_logs_to_file)
+        ),
+        SettingRow::CopyInvite => format!(
+            "Copy Invite On Start: {}",
+            on_off(app.settings.copy_invite_on_start)
+        ),
+        SettingRow::CheckForUpdates => {
+            if let UpdateStatus::Available(version) = &app.update_status {
+                format!("Install Update {version}")
+            } else {
+                "Check For Updates".to_owned()
+            }
+        }
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (index, row) in SETTING_ROWS.iter().enumerate() {
+        let selected = index == app.settings_selected;
+        let marker = if selected { "> " } else { "  " };
+        let style = if selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{marker}{}", row_text(*row)),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(format!(
+        "App version: {}",
+        sanitize_for_terminal(&app.app_version)
+    )));
+    lines.push(Line::from(format!(
+        "cloudflared path: {}",
+        sanitize_for_terminal(&app.cloudflared_path)
+    )));
+    lines.push(Line::from(format!(
+        "cloudflared version: {}",
+        sanitize_for_terminal(&app.cloudflared_version)
+    )));
+    lines.push(Line::from(format!(
+        "Updates: {}",
+        app.update_status.label()
+    )));
+    if let Some(note) = &app.settings_note {
+        lines.push(Line::from(sanitize_for_terminal(note)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "Up/Down choose a row. Enter or Space changes it. Updates are checked at startup or when you press Check For Updates. Installing ends a live session after a warning.",
+    ));
+    let widget = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL).title("Settings"))
         .wrap(Wrap { trim: true });
     frame.render_widget(widget, area);
@@ -1182,6 +1400,25 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &mut Popup) {
             format!(
                 "Agent \"{}\" wants to join.\n\nAccept (A): admit this agent and close registration.\nDeny (D): refuse this agent and keep the seat free.\n\nIf nobody decides, this request denies itself after the timeout (60 seconds by default).",
                 sanitize_for_terminal(name)
+            ),
+        ),
+        Popup::FirstLaunch => (
+            "Updates",
+            "Check for updates when StudioLeash starts?\n\nYes (Y): check at each start and ask before installing. Updates are never installed without asking.\nNo (N): keep checking off. You can still press Check For Updates in Settings.\n\nYou can change this later in Settings.".to_owned(),
+        ),
+        Popup::UpdateAvailable { version } => (
+            "Update available",
+            format!(
+                "StudioLeash {} is available. You run {}.\n\nInstall (I): download, check the SHA-256, install, then open the new version.\nLater (L): keep this version.",
+                sanitize_for_terminal(version),
+                crate::VERSION
+            ),
+        ),
+        Popup::ConfirmInstall { version } => (
+            "End the live session?",
+            format!(
+                "Installing {} closes StudioLeash. A live agent session ends: the tunnel closes, and the agent must join again with the new invite.\n\nInstall now (Y) or keep this session (N).",
+                sanitize_for_terminal(version)
             ),
         ),
         Popup::Approval(_) | Popup::LogDetail(_) => return,
@@ -1402,10 +1639,8 @@ mod tests {
 
     /// A detail view with far more lines than the popup can show.
     fn long_record() -> CallRecord {
-        let mut arguments: Vec<DetailLine> = vec![
-            DetailLine::plain("{"),
-            DetailLine::plain("  \"code\":"),
-        ];
+        let mut arguments: Vec<DetailLine> =
+            vec![DetailLine::plain("{"), DetailLine::plain("  \"code\":")];
         for index in 0..80 {
             arguments.push(DetailLine {
                 text: format!("    local v{index} = {index}"),
@@ -1853,5 +2088,103 @@ mod tests {
             ApprovalOutcome::Cancelled
         );
         assert!(queue.decide(ApprovalDecision::Allow).is_none());
+    }
+}
+
+#[cfg(test)]
+mod settings_and_update_tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn first_launch_answers_with_y_or_n() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.popup = Some(Popup::FirstLaunch);
+        assert_eq!(
+            on_key(&mut app, KeyCode::Char('y')),
+            Some(AppAction::FirstLaunchAnswer(true))
+        );
+        assert!(app.popup.is_none());
+        app.popup = Some(Popup::FirstLaunch);
+        assert_eq!(
+            on_key(&mut app, KeyCode::Esc),
+            Some(AppAction::FirstLaunchAnswer(false))
+        );
+    }
+
+    #[test]
+    fn first_launch_ignores_other_keys() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.popup = Some(Popup::FirstLaunch);
+        assert_eq!(on_key(&mut app, KeyCode::Char('x')), None);
+        assert!(matches!(app.popup, Some(Popup::FirstLaunch)));
+    }
+
+    #[test]
+    fn settings_rows_move_and_activate_from_the_keyboard() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.tab = Tab::Settings;
+        assert_eq!(on_key(&mut app, KeyCode::Down), None);
+        assert_eq!(app.settings_selected, 1);
+        assert_eq!(
+            on_key(&mut app, KeyCode::Enter),
+            Some(AppAction::SettingActivate(SettingRow::AskTimeout))
+        );
+        for _ in 0..10 {
+            on_key(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.settings_selected, SETTING_ROWS.len() - 1);
+        assert_eq!(
+            on_key(&mut app, KeyCode::Char(' ')),
+            Some(AppAction::SettingActivate(SettingRow::CheckForUpdates))
+        );
+    }
+
+    #[test]
+    fn update_popup_install_and_later() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.popup = Some(Popup::UpdateAvailable {
+            version: "0.2.0".to_owned(),
+        });
+        assert_eq!(
+            on_key(&mut app, KeyCode::Char('i')),
+            Some(AppAction::InstallUpdate)
+        );
+        app.popup = Some(Popup::ConfirmInstall {
+            version: "0.2.0".to_owned(),
+        });
+        assert_eq!(
+            on_key(&mut app, KeyCode::Char('n')),
+            Some(AppAction::DismissPopup)
+        );
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn saved_lines_are_queued_only_while_saving_is_on() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.push_log("off line".to_owned());
+        assert!(app.take_saved_lines().is_empty());
+        let on = Settings {
+            save_logs_to_file: true,
+            ..Settings::default()
+        };
+        app.set_settings(&on, None);
+        app.push_log("on line".to_owned());
+        assert_eq!(app.take_saved_lines(), vec!["on line".to_owned()]);
+        let off = Settings::default();
+        app.set_settings(&off, None);
+        app.push_log("later".to_owned());
+        assert!(app.take_saved_lines().is_empty());
+    }
+
+    #[test]
+    fn only_an_admitted_agent_counts_as_a_live_session() {
+        let mut app = App::new("0.1.0".to_owned());
+        assert!(!app.live_session());
+        app.agent = AgentSeat::Pending("x".to_owned());
+        assert!(!app.live_session());
+        app.agent = AgentSeat::Admitted("x".to_owned());
+        assert!(app.live_session());
     }
 }
