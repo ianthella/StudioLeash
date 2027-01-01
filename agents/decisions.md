@@ -639,3 +639,109 @@ The owner reviewed phase 4 and asked for five fixes. All five are in.
   scrolling, the Allow gate, the permission list scrolling, the stored
   result cap, and the integration test where a client disconnects while
   an approval waits.
+
+## Phase 5: settings, updater, release workflow
+
+### Luau detail view (fix before phase 5)
+
+- A run of Luau-marked lines in a detail view is now lexed as one block,
+  not line by line. `DetailView` joins the run, calls
+  `markup::highlight_luau` once, and splits the result back into rows.
+  Long strings and long comments that span lines stay what they are, and
+  `--]] code` after a closing long bracket shows the code, not a comment.
+- `CallRecord.arguments` became `Vec<DetailLine>`, so the Luau marking is
+  decided once, for the whole argument value, when the record is made.
+- Why: per-line lexing got both cases wrong, and the owner reported it.
+
+### Settings and updater decisions
+
+- Settings live in `settings.json` in the data folder. Unknown or wrong
+  fields fall back to defaults. A corrupt file gives defaults with a note
+  on the Settings tab. Saves go through a temp file and a rename.
+- Defaults: Auto Update off, Save Logs To File off, Copy Invite On Start
+  on, Ask Timeout 60 seconds (choices 15, 30, 45, 60). The ask timeout
+  applies at the next start, and a `--ask-timeout-secs` value given on the
+  command line wins for that run.
+- First launch asks once (Y turns on startup checks, N leaves them off).
+  Updates are checked only at startup, when auto update is on, and from
+  Check For Updates. Nothing runs on a timer.
+- Checks use `releases/latest` from the GitHub API and also ignore any
+  draft or pre-release in the response. Tags with a `-` suffix are
+  published as pre-releases by the workflow, so the updater never offers
+  them. A release without `StudioLeash.exe` and `StudioLeash.exe.sha256`
+  from this repository is an error, not an update.
+- Install order: download the exe and its SHA-256 into memory, verify,
+  then write `StudioLeash.exe.new` beside the running exe. Only after that
+  the swap runs: the running exe is renamed to `StudioLeash.exe.old`, the
+  new file is renamed into place, and a failed second rename puts the old
+  exe back. A failed download or checksum therefore never touches the exe
+  on disk. No signature check, as the spec says. The SHA-256 only guards
+  against a broken or swapped download.
+- Why a rename: Windows lets a running exe be renamed but not overwritten.
+- Old process to new process: the new exe is started with
+  `--update-wait-pid <old pid>`. It waits up to 60 seconds for that pid to
+  exit, which releases the one-instance mutex and the job, then retries
+  the lock for up to 10 seconds, then deletes `.old`.
+- Kill-on-close job: the new exe is created with
+  `CREATE_BREAKAWAY_FROM_JOB`. That needs `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+  on our job, which is now set. Breakaway is used only for the updated
+  exe. Studio and cloudflared are still created without the flag, so they
+  still die with the job. If the job refuses the breakaway, the new exe
+  starts without the flag.
+- Live session warning: a live session means an admitted agent. Installing
+  with one shows a popup ("End the live session?") before anything is
+  downloaded. Declining leaves the update waiting on the Settings row.
+- Copy Invite On Start only gates the first tunnel URL copy. A URL change
+  is still copied, because that is the alert the spec asks for.
+- Why `tunnel::http_agent` and `ensure_tls_provider` became `pub`: the
+  updater reuses the same bounded ureq agent and the ring provider, so it
+  has the same timeouts and no second TLS setup.
+- Dependencies: `semver` and `sha2` are now direct dependencies. Both were
+  already in `Cargo.lock` through other crates, so the lock change is only
+  the two root entries.
+- Job object: the breakaway flag is a small loosening. It only lets a
+  process that is created with the explicit flag leave the job. Nothing
+  else in StudioLeash does that.
+
+### Saved logs
+
+- "Save Logs To File" writes `studioleash.log` in the data folder. It is
+  TUI-only. Console mode does not write a saved log, because it has no
+  Settings tab.
+- Every line is redacted before it is written: the current join key (as
+  an exact value), any 64-character hex run (the key format), any `http`
+  or `https` URL, and any host under `trycloudflare.com`. Those are
+  replaced by `[key removed]` or `[url removed]`. The tunnel URL is never
+  put in the log queue in the first place; the redactor is the second
+  guard.
+- Why: the owner asked that saved logs never hold a key or the URL. A
+  pattern guard is needed because the session key is not exposed to the
+  TUI, and a call's arguments can contain anything.
+
+### Failures and corrections this phase
+
+- Run 53204847159 on commit 53e9632 (the Luau fix) failed the fmt step.
+  The commit was made before `cargo fmt --all`. Fixed by formatting in
+  the next commit. Rule kept: run `cargo fmt --all` and clippy before every
+  commit, not only before the push.
+- The first commit attempt failed because git had no author identity in
+  this sandbox. The repo-local identity was set to the author of the
+  previous commits (no global config was changed).
+- The Windows target cannot be checked on this Linux sandbox, because
+  `ring` needs an MSVC C compiler. The Windows-only code (job breakaway,
+  pid wait, rename swap, `OpenProcess`) compiles only in the CI Windows
+  job, and that is where it was verified.
+
+### Release workflow test
+
+- `.github/workflows/release.yml` runs on `v*` tags. It checks that the tag
+  base matches `Cargo.toml`, runs the tests, builds release, copies the exe
+  to `StudioLeash.exe`, writes `StudioLeash.exe.sha256`, re-checks the hash,
+  and publishes with `gh release create`. A tag with a `-` gets `--prerelease`.
+- Test: tag `v0.1.0-test.1` on `abcf865`. CI run 53207986727 passed, and
+  release run 53207986740 passed. The release was a pre-release with both
+  assets. The downloaded exe hashed to the value in the checksum file
+  (`0c46677a...2179`, 10163200 bytes).
+- Cleanup: the release was deleted (HTTP 204), and the tag was deleted on
+  the remote and locally. Both now return 404. No real version tag exists.
+  The owner decides when the first real tag is pushed.

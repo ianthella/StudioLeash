@@ -1209,7 +1209,7 @@ fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
             on_off(app.settings.auto_update)
         ),
         SettingRow::AskTimeout => format!(
-            "Ask Timeout: {} seconds (applies at next start)",
+            "Ask Timeout: {} seconds (capped at 60; applies at next start)",
             app.settings.ask_timeout_secs
         ),
         SettingRow::SaveLogs => format!(

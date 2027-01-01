@@ -3,11 +3,11 @@
 A Windows TUI that bridges a cloud AI agent to Roblox Studio over MCP.
 You approve who gets in.
 
-Status: phase 4. Admission: one admitted agent at a time, admitted
+Status: phase 5. Admission: one admitted agent at a time, admitted
 through an invite and an accept or deny popup. Permissions: every tool
 is Allow, Ask, or Deny by rule, default Ask, and the rules persist.
-Settings arrive in phase 5. See `agents/master.md` for the full spec
-and `agents/handoff.md` for what works today.
+Settings and updates are in place. See `agents/master.md` for the full
+spec and `agents/handoff.md` for what works today.
 
 ```
 Cloud agent (curl) > Cloudflare quick tunnel > StudioLeash > stdio > Studio MCP
@@ -183,6 +183,25 @@ the real URL and join key filled in, the two rules ("a denied call
 is not retried or worked around" and "if sent a new URL, use it and
 keep your session key"), and the same initialize, tools/list, and
 tools/call examples.
+
+## Settings and updates
+
+The Settings tab (press 3) holds Auto Update, Ask Timeout, Save Logs To
+File, Copy Invite On Start, the cloudflared path and version, the app
+version, and Check For Updates. Up/Down choose a row; Enter or Space
+changes it. Settings are saved in `settings.json` in the data folder.
+
+Updates are off until you say otherwise. The first launch asks whether to
+check at each start. StudioLeash checks only at startup (when Auto Update is
+on) and when you press Check For Updates. It never installs without asking.
+An install downloads the new `StudioLeash.exe`, checks it against the
+published SHA-256, and then replaces the running exe. If the download or
+check fails, the current version keeps running. If an agent is admitted,
+StudioLeash warns first, because the session ends when the app restarts.
+Pre-releases are never offered.
+
+Save Logs To File writes `studioleash.log` in the data folder. Keys and the
+tunnel URL are removed from every line before it is written.
 
 ## Test without Studio
 
