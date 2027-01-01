@@ -104,7 +104,7 @@ Local results for this phase: fmt, clippy and check pass locally.
 The full local `cargo test` link build in this sandbox (2 cores,
 2 GB RAM) was stopped after about 20 minutes still linking under
 memory pressure, so full test verification rests on CI, as in
-phases 1 and 2. Test counts: 49 unit tests (admission, app,
+phases 1 and 2. Test counts: 48 unit tests on Windows (49 in source, including one Linux-only lock-file test) (admission, app,
 tunnel, config and the rest) and 12 integration tests against the
 fake server, including the invite curl examples executed exactly
 as written. CI status is recorded in `agents/phases/03.md`.

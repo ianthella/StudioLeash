@@ -416,3 +416,9 @@ Append only. Each entry: date or phase, decision, why. Include failures.
     clippy and fmt, with rustfmt and clippy components added.
     That is a sandbox change, not a repo change. CI uses the
     Windows runner stable toolchain as before.
+  - First CI run (53143377640) passed fmt and clippy on Windows
+    and failed one unit test: the invite payload test asserted
+    every curl payload carried `jsonrpc` "2.0", but the register
+    payload is `{"name": "my-agent"}` by design. The assertion
+    now checks the name on the register line and `jsonrpc` only
+    on the three MCP lines. No product code changed for this fix.

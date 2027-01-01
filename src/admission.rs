@@ -731,13 +731,18 @@ mod tests {
             .filter(|line| line.starts_with("curl "))
             .collect();
         assert_eq!(curl_lines.len(), 4, "{invite}");
-        for line in &curl_lines {
+        for (index, line) in curl_lines.iter().enumerate() {
             assert!(!line.contains('\t'), "curl line must be one line: {line}");
             let start = line.find(" -d '").expect("payload") + " -d '".len();
             let end = line.rfind('\'').expect("closing quote");
             let payload: serde_json::Value =
                 serde_json::from_str(&line[start..end]).expect("payload JSON");
-            assert_eq!(payload["jsonrpc"], "2.0", "{line}");
+            if index == 0 {
+                // The register payload is a name, not a JSON-RPC call.
+                assert_eq!(payload["name"], "my-agent", "{line}");
+            } else {
+                assert_eq!(payload["jsonrpc"], "2.0", "{line}");
+            }
         }
         // The register example carries the join key; call examples
         // carry only the session-key placeholder.
