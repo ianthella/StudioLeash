@@ -3,10 +3,10 @@
 A Windows TUI that bridges a cloud AI agent to Roblox Studio over MCP.
 You approve who gets in.
 
-Status: phase 2. TUI shell and cloudflared tunnel management.
-Admission and permission rules arrive in later phases. See
-`agents/master.md` for the full spec and `agents/handoff.md` for what
-works today.
+Status: phase 3. Admission: one admitted agent at a time, admitted
+through an invite and an accept or deny popup. Permission rules
+arrive in later phases. See `agents/master.md` for the full spec and
+`agents/handoff.md` for what works today.
 
 ```
 Cloud agent (curl) > Cloudflare quick tunnel > StudioLeash > stdio > Studio MCP
@@ -39,12 +39,18 @@ StudioLeash opens a TUI with Session, Permissions and Settings tabs.
 It spawns Studio MCP over stdio (by default
 `cmd.exe /c %LOCALAPPDATA%\Roblox\mcp.bat`), serves `/mcp` on
 127.0.0.1, and starts a Cloudflare quick tunnel when cloudflared is
-found. The public tunnel URL never appears on screen: Copy Invite on
-the Session tab copies the invite to the clipboard. A bearer token is
-generated for this launch and included in that invite. The token
-changes every launch. If Studio is closed or its MCP server is off,
-the Session tab says what to switch on; turn it on, then press Retry
-in StudioLeash. No restart is needed.
+found. The public tunnel URL never appears on screen. When the
+tunnel first comes up, StudioLeash copies the invite to the
+clipboard automatically, and Copy Invite on the Session tab copies
+it again on demand. The invite holds the URL, a join key that is new
+every launch, instructions for the agent, and curl examples. The
+join key only registers: the agent sends a name, a popup asks you to
+accept or deny, and only an accepted agent gets a separate session
+key and can call tools. Registration closes when an agent is
+accepted. Kick voids both keys and copies a new invite. If Studio is
+closed or its MCP server is off, the Session tab says what to switch
+on; turn it on, then press Retry in StudioLeash. No restart is
+needed.
 
 Options:
 
@@ -55,23 +61,45 @@ Options:
 - `--cloudflared-command <path>` cloudflared binary for the tunnel
 - `--no-tunnel` do not start a tunnel
 - `--no-tui` console mode instead of the TUI (used by tests; prints
-  the local URL and bearer token like phase 1)
+  the local URL, the join key, and a local invite, and takes typed
+  `accept`, `deny`, and `kick` commands)
 - `--tool-timeout-secs <n>` tool call timeout (default 90)
+- `--register-timeout-secs <n>` registration wait before it denies
+  itself (default 60)
 
-Call it with curl. The token is required on every request. In
-console mode (`--no-tui`) the token is printed at startup; in TUI
-mode use Copy Invite.
+Call it with curl in two steps.
+
+First register with the join key from the invite. The request waits
+until the user accepts or denies it in StudioLeash: 60 seconds by
+default, then it denies itself. Only one registration can wait at a
+time. If accepted, the response contains the session key.
 
 ```
-curl -i http://127.0.0.1:8765/mcp ^
-  -H "Authorization: Bearer <token>" ^
+curl -s -X POST http://127.0.0.1:8765/register ^
+  -H "Authorization: Bearer <join-key>" ^
+  -H "Content-Type: application/json" ^
+  -d "{\"name\":\"my-agent\"}"
+```
+
+Then initialize with the session key (not the join key):
+
+```
+curl -s -i http://127.0.0.1:8765/mcp ^
+  -H "Authorization: Bearer <session-key>" ^
   -H "Content-Type: application/json" ^
   -H "Accept: application/json, text/event-stream" ^
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"1.0\"}}}"
 ```
 
-Then `tools/list`, then `tools/call` with a tool name and arguments,
-the same way. Tool names and schemas come from Studio at runtime.
+Then `tools/list`, then `tools/call` with a tool name and arguments
+from that list, the same way, with the session key on every request.
+Tool names and schemas come from Studio at runtime.
+
+The copied invite has single-line versions of these examples with
+the real URL and join key filled in, the two rules ("a denied call
+is not retried or worked around" and "if sent a new URL, use it and
+keep your session key"), and the same initialize, tools/list, and
+tools/call examples.
 
 ## Test without Studio
 

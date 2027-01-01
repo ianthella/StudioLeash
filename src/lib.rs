@@ -1,5 +1,5 @@
+pub mod admission;
 pub mod app;
-pub mod auth;
 pub mod bridge;
 pub mod clipboard;
 pub mod config;

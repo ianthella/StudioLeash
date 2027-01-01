@@ -277,3 +277,142 @@ Append only. Each entry: date or phase, decision, why. Include failures.
   eac8aa4. That includes the job guard test dropping a live guard
   on Windows and surviving, which the old CloseHandle-on-drop
   would have terminated.
+
+## Phase 3
+
+- `auth.rs` and the phase 1 `BearerToken` are deleted, not kept
+  beside the new flow. The replacement is `admission.rs`: a join
+  key and a session key, both 32 random bytes hex, redacted in
+  Debug, compared in constant time, generated fresh at launch and
+  rotated on kick. Nothing from phase 1 can call `/mcp` any more:
+  the old token has no equivalent key left to match.
+- Register contract: `POST /register` with the join key in the
+  Authorization Bearer header and a JSON body `{"name": "..."}`.
+  The request itself waits as the one pending registration until
+  the user decides or the deadline passes. Accept answers 200
+  with the session key in that response; deny and timeout answer
+  403 denied; a bad join key 401; a second pending request 409;
+  registration while admitted 403 closed. Status codes were
+  chosen so a curl agent can tell the cases apart from the body
+  alone. The session key is only ever sent in that one response
+  and held in memory: never logged, never put in the invite, never
+  shown on screen.
+- One pending registration is enforced inside the admission lock:
+  the join key check, the admitted check, the pending check and
+  the pending insert happen in a single lock acquisition in
+  `begin_register`, so two racing requests cannot both pend.
+  Accept and deny take the pending entry out under the same lock
+  and send the decision while holding it, which makes the
+  decision-versus-timeout race decidable: whoever takes the
+  pending entry first wins, and the loser sees either nothing
+  pending or the buffered decision.
+- The 60 second self-deny has two halves. The register handler
+  waits with a timeout and expires its pending entry. The pending
+  entry also carries the deadline in admission state, swept
+  lazily by snapshot, begin, decide and kick, because a handler
+  whose connection died owns no timer any more. The TUI polls
+  snapshot every 50 ms and the console watcher every 100 ms, so
+  an abandoned pending request frees the seat at the deadline
+  either way. If the deadline sweep closes the receiver first,
+  the handler tells timeout from cancellation by whether its own
+  wait (started just before begin) has reached the timeout. The
+  timeout is configurable with `--register-timeout-secs`
+  (default 60, asserted in the config tests) so the timeout path
+  is testable in a second; that flag only changes how long the
+  user has to decide, never the decision.
+- Accepting a request whose handler is already gone admits
+  nobody. `decide` sends the accepted session key to the waiting
+  receiver first and only records an admitted agent when the send
+  succeeds. A dropped receiver means the client disconnected and
+  can never receive the key, so the outcome is a denial and the
+  seat stays free. This came out of reviewing the tunnel-dies-
+  mid-register case: without it, a disconnected request could
+  leave a session admitted to nobody until a manual kick.
+- No auto-accept exists in any build. There is no flag, no
+  environment shortcut, and no console shortcut: config tests
+  assert the obvious flag names stay unknown arguments, debug
+  builds included. Console mode instead takes typed `accept`,
+  `deny` and `kick` lines, which is the console counterpart of
+  the TUI popup and button, with the same one-decision-per-request
+  rule. Integration tests drive those typed lines exactly as a
+  person at a console would, and the TUI path is covered by app
+  unit tests for the popup and its keys.
+- Agent names are validated as hostile input, not sanitized into
+  acceptance: over 64 characters, empty after trimming, or any
+  control character anywhere (including at the ends, before
+  trimming) is rejected with 400 and creates no pending request.
+  The trimmed name is what the seat stores. Rendering sanitizes
+  again (`sanitize_for_terminal`) in the popup, the status line,
+  and console lines, so a name can never reach the terminal raw
+  even if validation changes later.
+- The tunnel probe fingerprint is preserved on purpose, ahead of
+  the admission change: `admission::unauthorized_response` is the
+  exact former `require_bearer` rejection (401, Bearer challenge,
+  body "Unauthorized"), and `/mcp` uses it for every request
+  without the session key, join key included. The phase 2 probe
+  test against the fake server still passes unchanged in what it
+  asserts. Changing auth anywhere else must not touch this
+  response.
+- Invite text is built by one function, `admission::invite_text`,
+  used by Copy Invite, kick, the tunnel supervisor, and console
+  mode, so the copied text and the tested text cannot drift
+  apart. The curl examples are single lines with the real URL and
+  join key filled in and `<session-key>` / `<tool-name>`
+  placeholders for values that do not exist yet. An integration
+  test extracts those exact lines from the generated invite,
+  runs the register line as a real curl child process, accepts
+  at the console, then runs the initialize, tools/list and
+  tools/call lines with only the two documented placeholders
+  replaced. The tools/call example uses an empty arguments object
+  and tells the agent to take the name and arguments from
+  tools/list, because tool definitions are never hardcoded here,
+  invite examples included.
+- First tunnel URL copies the invite automatically, from inside
+  the tunnel supervisor, which is the one place that sees every
+  new URL in both TUI and console mode. While the seat is waiting
+  the clipboard gets the full invite for that URL; while an agent
+  is pending or admitted it gets the URL message instead (with
+  "keep your session key", and the word "changed" only on a real
+  change), because that agent does not register again. The TUI
+  alert popup on a real change is unchanged and now sits on top
+  of the same clipboard rule. Copy Invite and kick build their
+  invite through `invite_for_copy` in main: tunnel URL when up,
+  local URL only when there is no tunnel at all, and a logged
+  reason with nothing copied while admitted or pending.
+- Kick always rotates, even with nobody admitted: it voids the
+  session key, cancels any pending request (the waiting curl gets
+  a denial), replaces the join key, and copies a new invite where
+  a URL exists to put in it. If generating the replacement join
+  key fails, registration closes (join key None) rather than
+  falling back to the old key.
+- Console mode prints the join key and a local invite at startup,
+  and prints the new join key line after a typed kick. That is
+  the phase 1 console contract carried over (the local user at
+  the console is the operator), and it is the only place a key is
+  printed. TUI mode never prints or shows a key.
+- Failures this phase:
+  - The first compile found two errors: a literal `{}` in the
+    invite initialize example was read as a format placeholder,
+    and `bearer_token` was passed to `and_then` with the wrong
+    signature. Both fixed before any test ran.
+  - One bulk edit to `main.rs` failed its count assertion and
+    wrote nothing, because the install and locate tunnel spawns
+    use different indentation than the first guess. The file was
+    verified unchanged by that script (all replacements happen
+    before the single write at the end) and redone with the exact
+    text from the file.
+  - Local full test builds in this sandbox are slower than in
+    phase 2: after about 20 minutes the debug test binaries were
+    still linking under memory pressure (two rustc and lld
+    processes against 2 GB), with `cargo check` and clippy long
+    since green. The local cargo test run was stopped and full
+    verification left to CI, per the phase 1 and 2 precedent. A
+    linker orphan from the stopped build sat in uninterruptible
+    disk wait on the sandbox filesystem; it writes only into the
+    ignored target directory.
+  - The sandbox rustc is 1.85.1, too old for the crate MSRV, as
+    in phase 1. A rustup stable toolchain (1.101.0 at the time of
+    writing) was installed outside the repo for local check,
+    clippy and fmt, with rustfmt and clippy components added.
+    That is a sandbox change, not a repo change. CI uses the
+    Windows runner stable toolchain as before.

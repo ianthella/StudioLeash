@@ -5,6 +5,7 @@ use thiserror::Error;
 pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_PORT: u16 = 8765;
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 90;
+pub const DEFAULT_REGISTER_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -16,6 +17,7 @@ pub struct Config {
     pub no_tunnel: bool,
     pub cloudflared_command: Option<String>,
     pub tool_timeout_secs: u64,
+    pub register_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -29,6 +31,7 @@ impl Default for Config {
             no_tunnel: false,
             cloudflared_command: None,
             tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
+            register_timeout_secs: DEFAULT_REGISTER_TIMEOUT_SECS,
         }
     }
 }
@@ -56,6 +59,8 @@ pub enum ConfigError {
     PositionalArgument(String),
     #[error("invalid tool timeout: {0}")]
     InvalidToolTimeout(String),
+    #[error("invalid register timeout: {0}")]
+    InvalidRegisterTimeout(String),
 }
 
 pub const USAGE: &str = "\
@@ -70,6 +75,7 @@ Options:
   --no-tunnel            Do not start a tunnel
   --no-tui               Console mode for tests, no TUI
   --tool-timeout-secs <n>  Tool call timeout in seconds (default 90)
+  --register-timeout-secs <n>  Registration wait before it denies itself (default 60)
   --help                 Show this help
   --version              Show the version";
 
@@ -135,6 +141,12 @@ impl Config {
                         .parse::<u64>()
                         .map_err(|_| ConfigError::InvalidToolTimeout(value.clone()))?;
                 }
+                "--register-timeout-secs" => {
+                    let value = take_value("--register-timeout-secs")?;
+                    config.register_timeout_secs = value
+                        .parse::<u64>()
+                        .map_err(|_| ConfigError::InvalidRegisterTimeout(value.clone()))?;
+                }
                 other if other.starts_with('-') => {
                     return Err(ConfigError::UnknownArgument(other.to_owned()));
                 }
@@ -171,6 +183,8 @@ mod tests {
         assert!(!config.no_tunnel);
         assert_eq!(config.cloudflared_command, None);
         assert_eq!(config.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
+        assert_eq!(config.register_timeout_secs, DEFAULT_REGISTER_TIMEOUT_SECS);
+        assert_eq!(DEFAULT_REGISTER_TIMEOUT_SECS, 60);
     }
 
     #[test]
@@ -189,6 +203,7 @@ mod tests {
             "--no-tunnel",
             "--no-tui",
             "--tool-timeout-secs=1",
+            "--register-timeout-secs=2",
         ]);
         assert_eq!(config.port, 0);
         assert_eq!(config.bind, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
@@ -198,6 +213,7 @@ mod tests {
         assert!(config.no_tunnel);
         assert!(config.no_tui);
         assert_eq!(config.tool_timeout_secs, 1);
+        assert_eq!(config.register_timeout_secs, 2);
     }
 
     #[test]
@@ -225,5 +241,29 @@ mod tests {
             Config::parse(&["--tool-timeout-secs".to_owned(), "nope".to_owned()]),
             Err(ConfigError::InvalidToolTimeout(_))
         ));
+        assert!(matches!(
+            Config::parse(&["--register-timeout-secs".to_owned(), "nope".to_owned()]),
+            Err(ConfigError::InvalidRegisterTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn no_auto_accept_shortcut_flag() {
+        // There is no flag that skips the user decision, in any
+        // build. Acceptance happens in the TUI popup or, in console
+        // mode, only when a person types the command for that request.
+        for flag in [
+            "--auto-accept",
+            "--auto-accept-register",
+            "--accept-register",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(&[flag.to_owned()]),
+                    Err(ConfigError::UnknownArgument(_))
+                ),
+                "{flag} must stay unknown"
+            );
+        }
     }
 }

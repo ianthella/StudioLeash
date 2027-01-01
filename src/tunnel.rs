@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::RwLock;
 
+use crate::admission::{endpoint_url, invite_text, Admission, AgentSeat};
 use crate::clipboard::Clipboard;
 
 pub const CLOUDFLARED_ASSET: &str = "cloudflared-windows-amd64.exe";
@@ -303,9 +304,9 @@ fn http_agent(global_timeout: Duration, status_as_error: bool) -> ureq::Agent {
 
 /// True only for our own server's unauthenticated response: 401,
 /// a Bearer challenge, and the exact "Unauthorized" body from
-/// `auth::require_bearer`. Cloudflare error pages for a dead
-/// tunnel (502, 530, and friends) never match, nor does any other
-/// HTTP answer.
+/// `admission::unauthorized_response`. Cloudflare error pages for a
+/// dead tunnel (502, 530, and friends) never match, nor does any
+/// other HTTP answer.
 fn response_is_ours(status: u16, www_authenticate: Option<&str>, body: &str) -> bool {
     status == 401
         && www_authenticate
@@ -454,7 +455,38 @@ pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn new_url_message(url: &str) -> String {
-    format!("StudioLeash tunnel URL changed. Use this URL: {url}")
+    format!(
+        "StudioLeash tunnel URL changed. Use this URL: {} and keep your session key.",
+        endpoint_url(url)
+    )
+}
+
+/// The same message for a first tunnel URL, which is not a change.
+pub fn tunnel_url_message(url: &str) -> String {
+    format!(
+        "StudioLeash tunnel URL. Use this URL: {} and keep your session key.",
+        endpoint_url(url)
+    )
+}
+
+/// Clipboard text for a tunnel URL that is new to the agent.
+/// Nobody admitted yet: the full invite for that URL. An agent is
+/// pending or admitted: the new URL only, because a pending or
+/// admitted agent keeps its session and does not register again.
+fn tunnel_url_clipboard_text(admission: &Admission, url: &str, changed: bool) -> String {
+    match admission.snapshot().seat {
+        AgentSeat::Waiting => match admission.join_key_str() {
+            Some(join_key) => invite_text(url, &join_key),
+            None => new_url_message(url),
+        },
+        AgentSeat::Pending(_) | AgentSeat::Admitted(_) => {
+            if changed {
+                new_url_message(url)
+            } else {
+                tunnel_url_message(url)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +495,7 @@ pub async fn run_tunnel_supervisor(
     version: String,
     local_url: String,
     handle: TunnelHandle,
+    admission: Arc<Admission>,
     clipboard: Arc<dyn Clipboard>,
     log: tokio::sync::mpsc::Sender<String>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -584,10 +617,22 @@ pub async fn run_tunnel_supervisor(
                                 if first_url {
                                     let _ = log.send("Tunnel up.".to_owned()).await;
                                 }
-                                if changed {
-                                    let message = new_url_message(&url);
+                                if first_url || changed {
+                                    // First URL: copy the invite
+                                    // automatically. A real change:
+                                    // copy the new URL for an agent
+                                    // that stays admitted, or a fresh
+                                    // invite if nobody has joined yet.
+                                    let waiting = matches!(
+                                        admission.snapshot().seat,
+                                        AgentSeat::Waiting
+                                    );
+                                    let message =
+                                        tunnel_url_clipboard_text(&admission, &url, changed);
                                     if let Err(err) = clipboard.copy(&message) {
                                         let _ = log.send(format!("Tunnel up. Clipboard copy failed: {err}")).await;
+                                    } else if waiting {
+                                        let _ = log.send("Tunnel up. Invite copied to clipboard.".to_owned()).await;
                                     } else {
                                         let _ = log.send("Tunnel up. New URL copied to clipboard.".to_owned()).await;
                                     }
@@ -726,7 +771,36 @@ mod tests {
     #[test]
     fn new_url_message_has_url_for_clipboard_only() {
         let message = new_url_message("https://abc.trycloudflare.com");
-        assert!(message.contains("https://abc.trycloudflare.com"));
+        assert!(
+            message.contains("https://abc.trycloudflare.com/mcp"),
+            "{message}"
+        );
+        assert!(message.contains("keep your session key"), "{message}");
+    }
+
+    #[test]
+    fn first_url_clipboard_text_is_invite_only_while_waiting() {
+        use crate::admission::{Admission, BeginOutcome};
+        let adm = Arc::new(Admission::new(Duration::from_secs(60)).expect("admission"));
+        let join = adm.join_key_str().expect("join key");
+        let text = tunnel_url_clipboard_text(&adm, "https://abc.trycloudflare.com", false);
+        assert!(text.contains(&format!("Join key: {join}")), "{text}");
+        assert!(text.contains("https://abc.trycloudflare.com/mcp"), "{text}");
+        // Once a registration is pending, the clipboard text is the
+        // new URL only: no join key is handed out a second time.
+        assert!(matches!(
+            adm.begin_register("agent-one", Some(&join)),
+            BeginOutcome::Pending { .. }
+        ));
+        let text = tunnel_url_clipboard_text(&adm, "https://abc.trycloudflare.com", false);
+        assert!(text.contains("keep your session key"), "{text}");
+        assert!(
+            !text.contains("changed"),
+            "first URL is not a change: {text}"
+        );
+        assert!(!text.contains(&join), "join key leaked: {text}");
+        let text = tunnel_url_clipboard_text(&adm, "https://abc.trycloudflare.com", true);
+        assert!(text.contains("changed"), "{text}");
     }
 
     #[test]

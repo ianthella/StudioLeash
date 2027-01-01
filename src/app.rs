@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
+use crate::admission::AgentSeat;
 use crate::studio_supervisor::{StudioPhase, StudioStatus};
 use crate::tunnel::{TunnelPhase, TunnelStatus};
 
@@ -40,6 +41,7 @@ pub enum Popup {
     CloudflaredMissing { detail: String },
     LocateCloudflared { input: String, error: String },
     TunnelAlert { message: String },
+    AdmissionPending { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,12 +54,15 @@ pub enum AppAction {
     LocateCloudflared,
     DismissPopup,
     LocateSubmit(String),
+    AcceptAgent,
+    DenyAgent,
 }
 
 pub struct App {
     pub tab: Tab,
     pub studio: StudioStatus,
     pub tunnel: TunnelStatus,
+    pub agent: AgentSeat,
     pub log_lines: Vec<String>,
     pub log_scroll: usize,
     pub popup: Option<Popup>,
@@ -77,6 +82,7 @@ impl App {
             tab: Tab::Session,
             studio: StudioStatus::starting(),
             tunnel: TunnelStatus::off(),
+            agent: AgentSeat::Waiting,
             log_lines: Vec::new(),
             log_scroll: 0,
             popup: None,
@@ -113,6 +119,31 @@ impl App {
         if self.tunnel != status {
             self.tunnel = status;
             self.dirty = true;
+        }
+    }
+
+    /// Sync the agent seat from admission. A pending registration
+    /// opens the admission popup as soon as no other popup is in the
+    /// way. When the seat is no longer pending (decided, timed out,
+    /// or kicked) an admission popup closes itself.
+    pub fn set_agent(&mut self, seat: AgentSeat) {
+        if self.agent != seat {
+            self.agent = seat;
+            self.dirty = true;
+        }
+        match &self.agent {
+            AgentSeat::Pending(name) => {
+                if self.popup.is_none() {
+                    self.popup = Some(Popup::AdmissionPending { name: name.clone() });
+                    self.dirty = true;
+                }
+            }
+            AgentSeat::Waiting | AgentSeat::Admitted(_) => {
+                if matches!(self.popup, Some(Popup::AdmissionPending { .. })) {
+                    self.popup = None;
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -154,6 +185,30 @@ pub fn tunnel_word(phase: &TunnelPhase) -> (&'static str, Color) {
         TunnelPhase::Down => ("Down", Color::Red),
         TunnelPhase::Missing => ("Down", Color::Red),
         TunnelPhase::Off => ("Off", Color::Yellow),
+    }
+}
+
+/// The Agent status line: always a word plus a colour, and the name
+/// sanitized even though admission already rejects control characters.
+pub fn agent_line(seat: &AgentSeat) -> Line<'static> {
+    match seat {
+        AgentSeat::Waiting => Line::from(vec![
+            Span::raw("Agent: "),
+            Span::styled("Waiting", Style::default().fg(Color::Yellow)),
+        ]),
+        AgentSeat::Pending(name) => Line::from(vec![
+            Span::raw("Agent: "),
+            Span::styled("Waiting", Style::default().fg(Color::Yellow)),
+            Span::raw(format!(
+                " - {} (accept or deny)",
+                sanitize_for_terminal(name)
+            )),
+        ]),
+        AgentSeat::Admitted(name) => Line::from(vec![
+            Span::raw("Agent: "),
+            Span::styled("Admitted", Style::default().fg(Color::Green)),
+            Span::raw(format!(" - {}", sanitize_for_terminal(name))),
+        ]),
     }
 }
 
@@ -210,6 +265,15 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                     app.popup = None;
                     app.dirty = true;
                     return Some(AppAction::DismissPopup);
+                }
+                _ => return None,
+            },
+            Popup::AdmissionPending { .. } => match code {
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    return Some(AppAction::AcceptAgent);
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
+                    return Some(AppAction::DenyAgent);
                 }
                 _ => return None,
             },
@@ -322,9 +386,11 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         Tab::Settings => render_settings(app, frame, chunks[1]),
     }
 
-    let footer = Paragraph::new("Tab switch  1/2/3 tabs  R retry Studio  Q quit  Up/Down log")
-        .block(Block::default().borders(Borders::ALL).title("Keys"))
-        .alignment(Alignment::Center);
+    let footer = Paragraph::new(
+        "Tab switch  1/2/3 tabs  R retry Studio  A/D agent popup  Q quit  Up/Down log",
+    )
+    .block(Block::default().borders(Borders::ALL).title("Keys"))
+    .alignment(Alignment::Center);
     frame.render_widget(footer, chunks[2]);
 
     if let Some(popup) = &app.popup {
@@ -354,11 +420,7 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
             Span::styled(tunnel_text, Style::default().fg(tunnel_color)),
         ]),
         Line::from(sanitize_for_terminal(&app.tunnel.detail)),
-        Line::from(vec![
-            Span::raw("Agent: "),
-            Span::styled("Waiting", Style::default().fg(Color::Yellow)),
-            Span::raw(" (admission arrives in phase 3)"),
-        ]),
+        agent_line(&app.agent),
     ];
     let status = Paragraph::new(status_lines)
         .block(Block::default().borders(Borders::ALL).title("Status"))
@@ -464,6 +526,13 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &Popup) {
             "Tunnel",
             format!("{}\n\nPress Enter to dismiss.", sanitize_for_terminal(message)),
         ),
+        Popup::AdmissionPending { name } => (
+            "Agent admission",
+            format!(
+                "Agent \"{}\" wants to join.\n\nAccept (A): admit this agent and close registration.\nDeny (D): refuse this agent and keep the seat free.\n\nIf nobody decides, this request denies itself after the timeout (60 seconds by default).",
+                sanitize_for_terminal(name)
+            ),
+        ),
     };
     let widget = Paragraph::new(body)
         .block(
@@ -542,6 +611,61 @@ mod tests {
         assert!(text.contains("Quit"), "{text}");
         assert!(!text.contains("trycloudflare.com"), "URL leaked: {text}");
         assert!(!text.contains("secret"), "URL leaked: {text}");
+    }
+
+    #[test]
+    fn pending_agent_opens_popup_and_decision_keys_resolve_it() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_agent(AgentSeat::Pending("agent-one".to_owned()));
+        assert_eq!(
+            app.popup,
+            Some(Popup::AdmissionPending {
+                name: "agent-one".to_owned()
+            })
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('a')),
+            Some(AppAction::AcceptAgent)
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('D')),
+            Some(AppAction::DenyAgent)
+        );
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Esc),
+            Some(AppAction::DenyAgent)
+        );
+        // Once the seat is no longer pending the popup closes itself.
+        app.set_agent(AgentSeat::Admitted("agent-one".to_owned()));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn pending_popup_waits_behind_another_popup() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.popup = Some(Popup::TunnelAlert {
+            message: "Tunnel URL changed.".to_owned(),
+        });
+        app.set_agent(AgentSeat::Pending("agent-one".to_owned()));
+        assert!(matches!(app.popup, Some(Popup::TunnelAlert { .. })));
+        app.popup = None;
+        app.set_agent(AgentSeat::Pending("agent-one".to_owned()));
+        assert!(matches!(app.popup, Some(Popup::AdmissionPending { .. })));
+    }
+
+    #[test]
+    fn admitted_and_pending_names_render_sanitized() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_agent(AgentSeat::Pending("bad\nname".to_owned()));
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(&mut app, frame))
+            .expect("draw");
+        let text = format!("{}", terminal.backend());
+        assert!(text.contains("bad?name"), "{text}");
+        assert!(text.contains("Accept (A)"), "{text}");
+        assert!(text.contains("Deny (D)"), "{text}");
     }
 
     #[test]

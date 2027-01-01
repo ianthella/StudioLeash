@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyModifiers};
-use studioleash::app::{on_key, on_mouse, render, App, AppAction, Popup};
-use studioleash::auth::BearerToken;
+use studioleash::admission::{invite_text, Admission, AgentSeat, DecisionOutcome};
+use studioleash::app::{on_key, on_mouse, render, sanitize_for_terminal, App, AppAction, Popup};
 use studioleash::bridge::{new_studio_handle, StudioHandle};
 use studioleash::clipboard::{Clipboard, SystemClipboard};
 use studioleash::config::{Config, ParsedArgs, USAGE};
@@ -20,8 +20,9 @@ use studioleash::studio_supervisor::{
 use studioleash::tunnel::{
     app_data_dir, install_cloudflared, new_tunnel_handle, resolve_cloudflared,
     run_tunnel_supervisor, save_path, verify_cloudflared, ResolvedCloudflared, TunnelHandle,
-    TunnelPhase,
+    TunnelPhase, TunnelStatus,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -108,6 +109,7 @@ fn spawn_tunnel(
     resolved: &ResolvedCloudflared,
     local_url: &str,
     handle: TunnelHandle,
+    admission: Arc<Admission>,
     clipboard: Arc<dyn Clipboard>,
     log: mpsc::Sender<String>,
     shutdown: watch::Receiver<bool>,
@@ -117,10 +119,185 @@ fn spawn_tunnel(
         resolved.version.clone(),
         local_url.to_owned(),
         handle,
+        admission,
         clipboard,
         log,
         shutdown,
     ))
+}
+
+/// Build the invite text for a manual Copy Invite or a kick. The
+/// tunnel URL wins when the tunnel is up. With no tunnel at all
+/// (--no-tunnel) the local URL is the invite URL. A tunnel that is
+/// starting, down, or missing has no invite to hand out. Returns a
+/// short reason when no invite can be built.
+fn invite_for_copy(
+    admission: &Admission,
+    tunnel: &TunnelStatus,
+    local_url: &str,
+) -> Result<String, String> {
+    match admission.snapshot().seat {
+        AgentSeat::Admitted(_) => {
+            return Err("an agent is already admitted. Kick to admit a new agent".to_owned());
+        }
+        AgentSeat::Pending(_) => {
+            return Err("a registration is already waiting for accept or deny".to_owned());
+        }
+        AgentSeat::Waiting => {}
+    }
+    let base = if let Some(url) = &tunnel.url {
+        url.clone()
+    } else if tunnel.phase == TunnelPhase::Off {
+        local_url.to_owned()
+    } else {
+        return Err("the tunnel is not up yet, so there is no invite".to_owned());
+    };
+    let Some(join_key) = admission.join_key_str() else {
+        return Err("no join key is available".to_owned());
+    };
+    Ok(invite_text(&base, &join_key))
+}
+
+fn decision_log_line(outcome: Option<DecisionOutcome>) -> String {
+    match outcome {
+        Some(DecisionOutcome::Accepted(name)) => {
+            format!("Agent \"{}\" admitted.", sanitize_for_terminal(&name))
+        }
+        Some(DecisionOutcome::Denied(name)) => {
+            format!(
+                "Agent \"{}\" denied. The seat is free.",
+                sanitize_for_terminal(&name)
+            )
+        }
+        None => "No registration is waiting.".to_owned(),
+    }
+}
+
+/// Console mode has no popup, so it watches the seat and prints when
+/// a registration arrives. Accept and deny themselves are typed
+/// commands (see spawn_console_commands): nothing is ever accepted
+/// automatically.
+fn spawn_console_watcher(
+    admission: Arc<Admission>,
+    log: mpsc::Sender<String>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut previous = admission.snapshot().seat;
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            let seat = admission.snapshot().seat;
+            if seat != previous {
+                match &seat {
+                    AgentSeat::Pending(name) => {
+                        let _ = log
+                            .send(format!(
+                                "Agent \"{}\" wants to join. Type accept or deny.",
+                                sanitize_for_terminal(name)
+                            ))
+                            .await;
+                    }
+                    AgentSeat::Waiting => {
+                        if matches!(previous, AgentSeat::Pending(_)) {
+                            let _ = log
+                                .send("Registration ended. No agent was admitted.".to_owned())
+                                .await;
+                        }
+                    }
+                    AgentSeat::Admitted(_) => {}
+                }
+                previous = seat;
+            }
+        }
+    })
+}
+
+/// Console commands on stdin: accept, deny, kick. This is the
+/// console counterpart of the TUI popup and buttons. Each pending
+/// registration still needs its own typed decision. EOF (stdin
+/// closed, as in tests that never type) just ends this task; the
+/// server keeps running.
+fn spawn_console_commands(
+    admission: Arc<Admission>,
+    tunnel_handle: TunnelHandle,
+    local_url: String,
+    clipboard: Arc<dyn Clipboard>,
+    log: mpsc::Sender<String>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        loop {
+            let line = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                next = lines.next_line() => match next {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                },
+            };
+            let command = line.trim().to_ascii_lowercase();
+            match command.as_str() {
+                "" => {}
+                "accept" => {
+                    let _ = log.send(decision_log_line(admission.decide(true))).await;
+                }
+                "deny" => {
+                    let _ = log.send(decision_log_line(admission.decide(false))).await;
+                }
+                "kick" => {
+                    let outcome = admission.kick();
+                    let line = match &outcome.previous_agent {
+                        Some(name) if outcome.had_session => format!(
+                            "Kicked \"{}\". Both keys voided.",
+                            sanitize_for_terminal(name)
+                        ),
+                        _ if outcome.was_pending => {
+                            "Pending registration cancelled. Both keys voided.".to_owned()
+                        }
+                        _ => "Kick done. Both keys voided.".to_owned(),
+                    };
+                    let _ = log.send(line).await;
+                    let tunnel = tunnel_handle.read().await.clone();
+                    match invite_for_copy(&admission, &tunnel, &local_url) {
+                        Ok(invite) => match clipboard.copy(&invite) {
+                            Ok(()) => {
+                                let _ =
+                                    log.send("New invite copied to clipboard.".to_owned()).await;
+                            }
+                            Err(err) => {
+                                let _ = log.send(format!("New invite copy failed: {err}")).await;
+                            }
+                        },
+                        Err(reason) => {
+                            let _ = log.send(format!("New invite not copied: {reason}.")).await;
+                        }
+                    }
+                    if let Some(join_key) = admission.join_key_str() {
+                        let _ = log.send(format!("Join key: {join_key}")).await;
+                    }
+                }
+                _ => {
+                    let _ = log
+                        .send("Unknown console command. Type accept, deny, or kick.".to_owned())
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 async fn finish_task(task: JoinHandle<()>) {
@@ -145,7 +322,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
         Err(message) => (Some(message), None),
     };
 
-    let token = Arc::new(BearerToken::generate()?);
+    let admission = Arc::new(Admission::new(Duration::from_secs(
+        config.register_timeout_secs,
+    ))?);
     let command = studio_command_for(&config)?;
     let (listener, addr) = server::bind(&config).await?;
     let local_url = format!("http://{addr}");
@@ -168,7 +347,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             &config,
             listener,
             &local_url,
-            token,
+            admission,
             command,
             tunnel_resolution,
             &data_dir,
@@ -180,7 +359,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             &config,
             listener,
             &addr.to_string(),
-            token,
+            admission,
             command,
             tunnel_resolution,
             job_warning,
@@ -194,7 +373,7 @@ async fn run_console(
     config: &Config,
     listener: tokio::net::TcpListener,
     addr: &str,
-    token: Arc<BearerToken>,
+    admission: Arc<Admission>,
     command: StudioCommand,
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     job_warning: Option<String>,
@@ -218,14 +397,16 @@ async fn run_console(
         log_tx.clone(),
         shutdown_rx.clone(),
     );
+    let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
     let mut tunnel_task = None;
     match &tunnel_resolution {
         Some(Ok(resolved)) => {
             tunnel_task = Some(spawn_tunnel(
                 resolved,
                 &format!("http://{addr}"),
-                tunnel_handle,
-                Arc::new(SystemClipboard),
+                tunnel_handle.clone(),
+                admission.clone(),
+                clipboard.clone(),
                 log_tx.clone(),
                 shutdown_rx.clone(),
             ));
@@ -241,14 +422,36 @@ async fn run_console(
         }
     });
 
+    // Console commands and the admission watcher run for the whole
+    // session. See spawn_console_commands for why there is no
+    // automatic acceptance here.
+    let watcher_task =
+        spawn_console_watcher(admission.clone(), log_tx.clone(), shutdown_rx.clone());
+    let commands_task = spawn_console_commands(
+        admission.clone(),
+        tunnel_handle,
+        format!("http://{addr}"),
+        clipboard,
+        log_tx.clone(),
+        shutdown_rx.clone(),
+    );
+
     println!("StudioLeash {}", studioleash::VERSION);
     println!("Listening on http://{addr}/mcp");
-    println!("Bearer token: {}", token.as_str());
+    if let Some(join_key) = admission.join_key_str() {
+        println!("Join key: {join_key}");
+        println!(
+            "Local invite:\n{}",
+            invite_text(&format!("http://{addr}"), &join_key)
+        );
+    }
+    println!("Console commands: accept, deny, kick");
+    println!("Registration waits for accept or deny here. There is no automatic acceptance.");
 
     let result = server::serve(
         listener,
         studio_handle.clone(),
-        token,
+        admission,
         Duration::from_secs(config.tool_timeout_secs),
         shutdown_rx.clone(),
     )
@@ -259,6 +462,8 @@ async fn run_console(
     if let Some(task) = tunnel_task {
         finish_task(task).await;
     }
+    finish_task(watcher_task).await;
+    finish_task(commands_task).await;
     finish_task(log_task).await;
     result
 }
@@ -293,7 +498,7 @@ async fn run_tui(
     config: &Config,
     listener: tokio::net::TcpListener,
     local_url: &str,
-    token: Arc<BearerToken>,
+    admission: Arc<Admission>,
     command: StudioCommand,
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     data_dir: &Path,
@@ -320,7 +525,7 @@ async fn run_tui(
     let mut server_task = tokio::spawn(server::serve(
         listener,
         studio_handle.clone(),
-        token.clone(),
+        admission.clone(),
         Duration::from_secs(config.tool_timeout_secs),
         shutdown_rx.clone(),
     ));
@@ -340,6 +545,7 @@ async fn run_tui(
                 resolved,
                 local_url,
                 tunnel_handle.clone(),
+                admission.clone(),
                 clipboard.clone(),
                 log_tx.clone(),
                 shutdown_rx.clone(),
@@ -375,6 +581,7 @@ async fn run_tui(
             app.push_log(line);
         }
         app.set_studio(studio_status.read().await.clone());
+        app.set_agent(admission.snapshot().seat);
         let tunnel_now = tunnel_handle.read().await.clone();
         if let Some(url) = &tunnel_now.url {
             if last_tunnel_url.as_deref() != Some(url.as_str()) {
@@ -412,6 +619,7 @@ async fn run_tui(
                                 &resolved,
                                 local_url,
                                 tunnel_handle.clone(),
+                                admission.clone(),
                                 clipboard.clone(),
                                 log_tx.clone(),
                                 shutdown_rx.clone(),
@@ -465,26 +673,50 @@ async fn run_tui(
                     }
                 }
                 AppAction::Kick => {
-                    app.push_log(
-                        "Kick: no agent is admitted yet. Admission arrives in phase 3.".to_owned(),
-                    );
+                    let outcome = admission.kick();
+                    match &outcome.previous_agent {
+                        Some(name) if outcome.had_session => {
+                            app.push_log(format!(
+                                "Kicked \"{}\". Both keys voided.",
+                                sanitize_for_terminal(name)
+                            ));
+                        }
+                        _ if outcome.was_pending => {
+                            app.push_log(
+                                "Pending registration cancelled. Both keys voided.".to_owned(),
+                            );
+                        }
+                        _ => {
+                            app.push_log("Kick done. Both keys voided.".to_owned());
+                        }
+                    }
+                    let tunnel_now = tunnel_handle.read().await.clone();
+                    match invite_for_copy(&admission, &tunnel_now, local_url) {
+                        Ok(invite) => match clipboard.copy(&invite) {
+                            Ok(()) => app.push_log("New invite copied to clipboard.".to_owned()),
+                            Err(err) => app.push_log(format!("New invite copy failed: {err}")),
+                        },
+                        Err(reason) => {
+                            app.push_log(format!("New invite not copied: {reason}."));
+                        }
+                    }
+                }
+                AppAction::AcceptAgent => {
+                    app.push_log(decision_log_line(admission.decide(true)));
+                }
+                AppAction::DenyAgent => {
+                    app.push_log(decision_log_line(admission.decide(false)));
                 }
                 AppAction::CopyInvite => {
-                    let url = tunnel_handle.read().await.url.clone();
-                    match url {
-                        Some(url) => {
-                            let invite = format!(
-                                "StudioLeash invite\nURL: {url}/mcp\nBearer token: {}\n",
-                                token.as_str()
-                            );
-                            match clipboard.copy(&invite) {
-                                Ok(()) => app.push_log("Invite copied to clipboard.".to_owned()),
-                                Err(err) => app.push_log(format!("Copy Invite failed: {err}")),
-                            }
+                    let tunnel_now = tunnel_handle.read().await.clone();
+                    match invite_for_copy(&admission, &tunnel_now, local_url) {
+                        Ok(invite) => match clipboard.copy(&invite) {
+                            Ok(()) => app.push_log("Invite copied to clipboard.".to_owned()),
+                            Err(err) => app.push_log(format!("Copy Invite failed: {err}")),
+                        },
+                        Err(reason) => {
+                            app.push_log(format!("Copy Invite: {reason}."));
                         }
-                        None => app.push_log(
-                            "Copy Invite: tunnel is not up yet, so there is no invite.".to_owned(),
-                        ),
                     }
                 }
                 AppAction::InstallCloudflared => {
@@ -528,6 +760,7 @@ async fn run_tui(
                                     &resolved,
                                     local_url,
                                     tunnel_handle.clone(),
+                                    admission.clone(),
                                     clipboard.clone(),
                                     log_tx.clone(),
                                     shutdown_rx.clone(),
