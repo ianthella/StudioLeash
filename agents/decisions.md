@@ -215,3 +215,8 @@ Append only. Each entry: date or phase, decision, why. Include failures.
     are now shadowed by the inherent `creation_flags` on current
     stable. Fixed all five; signatures had been verified against
     the windows-sys 0.101 source, but feature gating was missed.
+
+- CI verified on Windows: run 53080516787 passed every step (fmt,
+  clippy, tests, release build, artifact upload) on commit
+  b7178c4. The ring TLS provider built cleanly with MSVC through
+  the cc crate, with no aws-lc native build.
