@@ -4,6 +4,7 @@
 //! app processes in parallel set `STUDIOLEASH_INSTANCE_NAME` to give
 //! each process its own guard; real launches leave it unset.
 
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;

@@ -208,3 +208,10 @@ Append only. Each entry: date or phase, decision, why. Include failures.
     channel and starve `child.wait()`. Fixed by killing and reaping
     the child when both pipes close, which also falls into the
     restart path.
+  - First CI run (53080312313) failed at clippy on Windows-only
+    code the Linux sandbox cannot compile: `CreateJobObjectW` and
+    `CreateMutexW` need the windows-sys `Win32_Security` feature,
+    a path import was unused on Windows, and `CommandExt` imports
+    are now shadowed by the inherent `creation_flags` on current
+    stable. Fixed all five; signatures had been verified against
+    the windows-sys 0.101 source, but feature gating was missed.

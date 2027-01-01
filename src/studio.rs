@@ -72,6 +72,7 @@ pub async fn spawn(command: StudioCommand) -> Result<UpstreamClient, StudioError
         cmd.kill_on_drop(true);
         #[cfg(windows)]
         {
+            #[allow(unused_imports)] // creation_flags is inherent on new rustc
             use std::os::windows::process::CommandExt;
             // Hidden child: no console window for the Studio MCP process.
             cmd.creation_flags(0x0800_0000);

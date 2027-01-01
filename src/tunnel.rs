@@ -394,6 +394,7 @@ pub async fn run_tunnel_supervisor(
             .kill_on_drop(true);
         #[cfg(windows)]
         {
+            #[allow(unused_imports)] // creation_flags is inherent on new rustc
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
