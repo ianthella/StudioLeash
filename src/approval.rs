@@ -70,9 +70,14 @@ impl ApprovalOutcome {
 pub struct PendingApproval {
     pub id: u64,
     pub tool: String,
-    /// Arguments as sent, pretty printed, one string per line, safe to
-    /// show. Empty when the call had no arguments.
+    /// Arguments as sent, one display line each, safe to show. A string
+    /// value is expanded to real lines so Luau can be highlighted, and
+    /// the whole text is kept: what an approval shows is never
+    /// truncated. Empty when the call had no arguments.
     pub arguments: Vec<String>,
+    /// Index of each argument line in `arguments` that carries Luau
+    /// worth highlighting.
+    pub luau_lines: Vec<usize>,
     /// Seconds shown in the countdown when the wait started.
     pub timeout_secs: u64,
 }
@@ -312,18 +317,25 @@ pub fn budget_spent_error() -> McpError {
 /// The request as the popup and the log show it: the exact name and
 /// arguments, terminal-safe.
 pub fn describe_request(request: &CallToolRequestParams, timeout: Duration) -> PendingApproval {
-    let arguments = match &request.arguments {
-        Some(value) => markup::display_lines(
-            &serde_json::to_string_pretty(value)
-                .unwrap_or_else(|_| "{\"error\": \"arguments could not be shown\"}".to_owned()),
-        ),
+    // The approval shows the whole request, never a capped copy, so the
+    // person deciding sees every line that will run.
+    let lines = match &request.arguments {
+        Some(value) => crate::log_view::arguments_detail_lines(value),
         None => Vec::new(),
     };
+    let luau_lines: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.luau)
+        .map(|(index, _)| index)
+        .collect();
+    let arguments = lines.into_iter().map(|line| line.text).collect();
     PendingApproval {
         // Filled in by `begin`, when the request gets its id.
         id: 0,
         tool: markup::sanitize(&request.name),
         arguments,
+        luau_lines,
         timeout_secs: timeout.as_secs(),
     }
 }

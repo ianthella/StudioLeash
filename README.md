@@ -82,8 +82,11 @@ because a rule the app cannot keep is not a rule.
 
 The Permissions tab lists the tools Studio has sent. Up and Down move
 the selection, Left, Right, or Space cycles the selected rule, and S
-sets every known tool at once. A new tool appears the first time
-`tools/list` returns it, at Ask.
+sets every known tool at once. The list scrolls: PageUp and PageDown
+move a screen at a time and the mouse wheel scrolls it, so a list
+longer than the window still shows every tool and the title says
+`Tools 1-18 of 40` when some are out of view. A new tool appears the
+first time `tools/list` returns it, at Ask.
 
 A tool with an Ask rule holds the call until you decide:
 
@@ -93,6 +96,9 @@ A tool with an Ask rule holds the call until you decide:
   re-read from the agent.
 - Input is ignored for the first half second after the popup opens, so
   a keypress meant for something else cannot approve a call.
+- A request longer than the popup scrolls. Allow does nothing until the
+  last line has been on screen, so a request cannot be approved unseen.
+  Deny is always available. The footer shows which of the two applies.
 - If nobody decides, the wait times out and the call is denied. It is
   not retried.
 - Kick cancels a waiting approval. It never runs later, and a late
@@ -115,8 +121,17 @@ approval, the same as the popup.
 The Session log keeps the newest 500 lines and at most 512 KB of text,
 so a long session cannot grow memory without limit. Up and Down move
 the selection, Enter opens the selected call in the detail view, which
-shows the full arguments and result with Copy (C) and Back (Esc). The
-approval popup uses the same view.
+shows the arguments and result with Copy (C) and Back (Esc). The
+approval popup uses the same view. Up and Down scroll one screen row,
+PageUp and PageDown a page, Home and End jump to the top and bottom,
+and the mouse wheel scrolls too. The title says `(more above)` and the
+bottom border says `more below` while lines are still hidden, so a
+long request never looks finished at the border. An approval's Allow
+key does nothing until the end of the request has been on screen.
+
+A stored result is capped at 64 KB with a note saying the full result
+went to the agent. What an approval shows is never cut: the popup
+shows every argument line.
 
 Tool output that is an image, audio, or a binary resource is shown as a
 placeholder line, such as `[image: image/png data, 1536 bytes, not
@@ -128,9 +143,12 @@ shown as visible `?` symbols. That applies to tool names, arguments,
 results, log lines, the detail view, and agent names. Registration
 names carrying any of those characters are rejected outright.
 
-Luau in a string argument is highlighted by a small hand written
-highlighter: keywords, quoted strings and long `[[ ]]` strings, line
-and long comments, numbers, and Roblox globals. No highlighting library.
+A string argument is shown as the lines it really is, not as one JSON
+string full of `\n` escapes, so `execute_luau` code reads as code. Luau
+is highlighted by a small hand written highlighter: keywords, quoted
+strings and long `[[ ]]` strings, line and long comments, numbers, and
+Roblox globals. No highlighting library. The approval popup, the log
+detail view, and Copy all show the same expanded lines.
 
 Call it with curl in two steps.
 

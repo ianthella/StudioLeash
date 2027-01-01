@@ -12,7 +12,7 @@ use ratatui::Frame;
 
 use crate::admission::AgentSeat;
 use crate::approval::{countdown_text, input_ignored, PendingApproval};
-use crate::log_view::{CallRecord, DetailView, LogHistory, RecordStore};
+use crate::log_view::{CallRecord, DetailLine, DetailView, LogHistory, RecordStore};
 use crate::markup;
 use crate::permissions::{Rule, RuleStore};
 use crate::studio_supervisor::{StudioPhase, StudioStatus};
@@ -55,6 +55,26 @@ pub struct ApprovalPopup {
     /// second changes.
     pub shown_countdown: String,
 }
+
+impl ApprovalPopup {
+    /// The approval view for the pending request. A line marked as Luau
+    /// is highlighted, and scrolling keeps the popup's place in the
+    /// request when the countdown ticks.
+    fn view_for(request: &PendingApproval, countdown: &str) -> DetailView {
+        let arguments: Vec<DetailLine> = request
+            .arguments
+            .iter()
+            .enumerate()
+            .map(|(index, text)| DetailLine {
+                text: text.clone(),
+                luau: request.luau_lines.contains(&index),
+            })
+            .collect();
+        DetailView::for_approval(&request.tool, &arguments, countdown, APPROVAL_NOTE)
+    }
+}
+
+const APPROVAL_NOTE: &str = "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens, and Allow opens once every line has been on screen.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
@@ -123,6 +143,11 @@ pub struct App {
     pub cloudflared_version: String,
     pub permission_rows: Vec<PermissionRow>,
     pub permission_selected: usize,
+    /// First permission row drawn, so a list longer than the window can
+    /// be scrolled through and every row can be reached.
+    pub permission_window_start: usize,
+    /// Rows the list can show, set by the last render.
+    pub permission_visible_rows: usize,
     /// Line about the rules file: missing, corrupt, or unsaved.
     pub permission_note: Option<String>,
     pub tab_area: Rect,
@@ -154,6 +179,8 @@ impl App {
             cloudflared_version: "unknown".to_owned(),
             permission_rows: Vec::new(),
             permission_selected: 0,
+            permission_window_start: 0,
+            permission_visible_rows: 0,
             permission_note: None,
             tab_area: Rect::default(),
             button_areas: Vec::new(),
@@ -259,12 +286,7 @@ impl App {
                 }
                 if !already_shown {
                     let countdown = countdown_text(remaining);
-                    let view = DetailView::for_approval(
-                        &request.tool,
-                        &request.arguments,
-                        &countdown,
-                        "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens.",
-                    );
+                    let view = ApprovalPopup::view_for(&request, &countdown);
                     self.popup = Some(Popup::Approval(ApprovalPopup {
                         request,
                         opened_at: Instant::now(),
@@ -274,17 +296,18 @@ impl App {
                     self.dirty = true;
                 } else if let Some(Popup::Approval(popup)) = &mut self.popup {
                     // Tick the countdown, redrawing only when the shown
-                    // second changes.
+                    // second changes. The scroll and the "end was on
+                    // screen" state carry over, so a tick does not send
+                    // the reader back to the top or re-lock Allow.
                     let countdown = countdown_text(remaining);
                     if countdown != popup.shown_countdown {
                         popup.shown_countdown = countdown.clone();
-                        let note = "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens.";
-                        popup.view = DetailView::for_approval(
-                            &popup.request.tool,
-                            &popup.request.arguments,
-                            &countdown,
-                            note,
-                        );
+                        let mut view = ApprovalPopup::view_for(&popup.request, &countdown);
+                        view.scroll = popup.view.scroll;
+                        view.rows = popup.view.rows;
+                        view.visible_rows = popup.view.visible_rows;
+                        view.saw_end = popup.view.saw_end;
+                        popup.view = view;
                         self.dirty = true;
                     }
                 }
@@ -344,6 +367,20 @@ impl App {
         let next = (self.permission_selected as i32 + delta).clamp(0, max as i32) as usize;
         if next != self.permission_selected {
             self.permission_selected = next;
+            self.dirty = true;
+        }
+    }
+
+    /// Scroll the Permissions list without moving the selection, for
+    /// the mouse wheel.
+    pub fn scroll_permissions(&mut self, delta: i32) {
+        let max = self
+            .permission_rows
+            .len()
+            .saturating_sub(self.permission_visible_rows.max(1));
+        let next = (self.permission_window_start as i32 + delta).clamp(0, max as i32) as usize;
+        if next != self.permission_window_start {
+            self.permission_window_start = next;
             self.dirty = true;
         }
     }
@@ -487,7 +524,15 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                 }
                 match code {
                     KeyCode::Char('a') | KeyCode::Char('A') => {
-                        return Some(AppAction::ApproveCall);
+                        // Allow waits until every line has been on screen,
+                        // so a request that scrolls is never approved
+                        // unseen. Deny is always available.
+                        match &app.popup {
+                            Some(Popup::Approval(popup)) if popup.view.saw_end => {
+                                return Some(AppAction::ApproveCall);
+                            }
+                            _ => return None,
+                        }
                     }
                     KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Esc => {
                         return Some(AppAction::DenyCall);
@@ -495,21 +540,12 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                     KeyCode::Char('c') | KeyCode::Char('C') => {
                         return Some(AppAction::CopyDetail);
                     }
-                    KeyCode::Up => {
-                        if let Some(Popup::Approval(popup)) = &mut app.popup {
-                            popup.view.scroll_by(-1);
+                    other => {
+                        if scroll_detail_key(app, other) {
                             app.dirty = true;
                         }
                         return None;
                     }
-                    KeyCode::Down => {
-                        if let Some(Popup::Approval(popup)) = &mut app.popup {
-                            popup.view.scroll_by(1);
-                            app.dirty = true;
-                        }
-                        return None;
-                    }
-                    _ => return None,
                 }
             }
             Popup::LogDetail(_) => match code {
@@ -521,26 +557,12 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     return Some(AppAction::CopyDetail);
                 }
-                KeyCode::Up => {
-                    if let Some(Popup::LogDetail(view)) = &mut app.popup {
-                        view.scroll_by(-1);
+                other => {
+                    if scroll_detail_key(app, other) {
                         app.dirty = true;
                     }
                     return None;
                 }
-                KeyCode::Down => {
-                    if let Some(Popup::LogDetail(view)) = &mut app.popup {
-                        view.scroll_by(1);
-                        app.dirty = true;
-                    }
-                    return None;
-                }
-                KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    app.popup = None;
-                    app.dirty = true;
-                    return Some(AppAction::BackFromDetail);
-                }
-                _ => return None,
             },
         }
     }
@@ -587,11 +609,19 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
             None
         }
         KeyCode::PageUp => {
-            app.scroll_log(-10);
+            if app.tab == Tab::Permissions {
+                app.move_permission_selection(-(app.permission_visible_rows.max(1) as i32));
+            } else {
+                app.scroll_log(-10);
+            }
             None
         }
         KeyCode::PageDown => {
-            app.scroll_log(10);
+            if app.tab == Tab::Permissions {
+                app.move_permission_selection(app.permission_visible_rows.max(1) as i32);
+            } else {
+                app.scroll_log(10);
+            }
             None
         }
         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
@@ -610,6 +640,40 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
         }
         _ => None,
     }
+}
+
+/// Scroll whichever detail view is open, by wrapped rows. Up and Down
+/// move one row, PageUp and PageDown one screen, and Home and End jump
+/// to the top and the bottom.
+/// The detail view on screen, whichever popup owns it.
+fn detail_view_mut(app: &mut App) -> Option<&mut DetailView> {
+    match &mut app.popup {
+        Some(Popup::Approval(popup)) => Some(&mut popup.view),
+        Some(Popup::LogDetail(view)) => Some(view),
+        _ => None,
+    }
+}
+
+fn scroll_detail_key(app: &mut App, code: crossterm::event::KeyCode) -> bool {
+    use crossterm::event::KeyCode;
+    let Some(view) = detail_view_mut(app) else {
+        return false;
+    };
+    let page = view.page() as i32;
+    let before = view.scroll;
+    match code {
+        KeyCode::Up => view.scroll_by(-1),
+        KeyCode::Down => view.scroll_by(1),
+        KeyCode::PageUp => view.scroll_by(-page),
+        KeyCode::PageDown => view.scroll_by(page),
+        KeyCode::Home => view.scroll = 0,
+        KeyCode::End => {
+            let max = view.max_scroll();
+            view.scroll = max;
+        }
+        _ => return false,
+    }
+    view.scroll != before
 }
 
 fn cycle_selected_rule(app: &App) -> Option<AppAction> {
@@ -644,6 +708,20 @@ pub fn on_mouse(app: &mut App, event: crossterm::event::MouseEvent) -> Option<Ap
     use crossterm::event::{MouseButton, MouseEventKind};
     let (column, row) = (event.column, event.row);
     if app.popup.is_some() {
+        // A detail view scrolls with the wheel. Scrolling decides
+        // nothing, so the popup's input grace period does not apply to
+        // it: it cannot approve a call.
+        let delta = match event.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+        if delta != 0 {
+            if let Some(view) = detail_view_mut(app) {
+                view.scroll_by(delta);
+                app.dirty = true;
+            }
+        }
         return None;
     }
     match event.kind {
@@ -664,9 +742,11 @@ pub fn on_mouse(app: &mut App, event: crossterm::event::MouseEvent) -> Option<Ap
                     return Some(AppAction::SetAllRules(Rule::next_set_all(app)));
                 }
                 if rect_contains(app.permission_rows_area, column, row) {
-                    let offset = (row - app.permission_rows_area.y) as usize;
-                    if offset < app.permission_rows.len() {
-                        app.permission_selected = offset;
+                    // Row 0 is the top border, so the first text row is 1.
+                    let offset = (row.saturating_sub(app.permission_rows_area.y + 1)) as usize;
+                    let index = app.permission_window_start + offset;
+                    if offset < app.permission_visible_rows && index < app.permission_rows.len() {
+                        app.permission_selected = index;
                         app.dirty = true;
                         return cycle_selected_rule(app);
                     }
@@ -699,11 +779,19 @@ pub fn on_mouse(app: &mut App, event: crossterm::event::MouseEvent) -> Option<Ap
             None
         }
         MouseEventKind::ScrollDown => {
-            app.scroll_log(1);
+            if app.tab == Tab::Permissions {
+                app.scroll_permissions(1);
+            } else {
+                app.scroll_log(1);
+            }
             None
         }
         MouseEventKind::ScrollUp => {
-            app.scroll_log(-1);
+            if app.tab == Tab::Permissions {
+                app.scroll_permissions(-1);
+            } else {
+                app.scroll_log(-1);
+            }
             None
         }
         _ => None,
@@ -741,13 +829,13 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     }
 
     let footer = Paragraph::new(
-        "Tab switch  1/2/3 tabs  Up/Down select  Enter open  Left/Right or Space cycle rule  S set all  A allow D deny in popups  C copy  Esc back  Q quit",
+        "Tab switch  1/2/3 tabs  Up/Down select  PageUp/PageDown page  Enter open  Left/Right or Space cycle rule  S set all  A allow D deny in popups  C copy  Esc back  Q quit",
     )
     .block(Block::default().borders(Borders::ALL).title("Keys"))
     .alignment(Alignment::Center);
     frame.render_widget(footer, chunks[2]);
 
-    if let Some(popup) = &app.popup {
+    if let Some(popup) = &mut app.popup {
         render_popup(frame, area, popup);
     }
 }
@@ -901,10 +989,31 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
         rows[0],
     );
 
+    // The list scrolls, so a tool past the window height is still
+    // reachable with the keyboard or the mouse. The window follows the
+    // selection and never leaves it off screen.
+    let visible = rows[1].height.saturating_sub(2).max(1) as usize;
+    app.permission_visible_rows = visible;
+    let total = app.permission_rows.len();
+    let max_start = total.saturating_sub(visible);
+    if app.permission_window_start > max_start {
+        app.permission_window_start = max_start;
+    }
+    if app.permission_selected < app.permission_window_start {
+        app.permission_window_start = app.permission_selected;
+    } else if app.permission_selected >= app.permission_window_start + visible {
+        app.permission_window_start = app.permission_selected + 1 - visible;
+    }
+    if app.permission_window_start > max_start {
+        app.permission_window_start = max_start;
+    }
+    let start = app.permission_window_start;
     let lines: Vec<Line> = app
         .permission_rows
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(index, row)| {
             let (word, color) = rule_word(row.rule);
             let marker = if index == app.permission_selected {
@@ -918,8 +1027,18 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
             ])
         })
         .collect();
+    let title = if total > visible {
+        format!(
+            "Tools {}-{} of {}",
+            start + 1,
+            (start + visible).min(total),
+            total
+        )
+    } else {
+        "Tools".to_owned()
+    };
     let list = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title("Tools"))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .wrap(Wrap { trim: false });
     frame.render_widget(list, rows[1]);
 }
@@ -955,35 +1074,80 @@ fn popup_area(area: Rect) -> Rect {
     horizontal[1]
 }
 
-fn render_detail_view(frame: &mut Frame, area: Rect, view: &DetailView) {
+fn render_detail_view(frame: &mut Frame, area: Rect, view: &mut DetailView) {
     let rect = popup_area(area);
-    let footer = if view.approval {
-        "A allow  D deny  C copy  Up/Down scroll"
-    } else {
-        "C copy  Esc back  Up/Down scroll"
-    };
-    let mut text = view.visible();
+    // The popup has a border, one blank row, and a footer row, so the
+    // body gets what is left. Wrapping is done by the view itself, one
+    // row per screen row, which is what lets a scroll of one move one
+    // row and what lets the tests check the real drawn output.
+    let inner_width = rect.width.saturating_sub(2).max(1);
+    let body_height = rect.height.saturating_sub(4).max(1);
+    let body = view.body(inner_width, body_height);
+
+    let mut text: Vec<Line> = body;
+    while text.len() < body_height as usize {
+        text.push(Line::from(""));
+    }
     text.push(Line::from(""));
-    text.push(Line::from(Span::styled(
-        footer.to_owned(),
-        Style::default().fg(Color::Yellow),
-    )));
+    if view.approval {
+        let allow = if view.saw_end {
+            "A allow"
+        } else {
+            "A allow (scroll to the end)"
+        };
+        text.push(Line::from(vec![
+            Span::styled(allow, Style::default().fg(Color::Yellow)),
+            Span::styled(
+                "  D deny  C copy  Up/Down/PageUp/PageDown scroll",
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    } else {
+        text.push(Line::from(Span::styled(
+            "C copy  Esc back  Up/Down/PageUp/PageDown scroll",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    let title = if view.more_above() {
+        format!("{} (more above)", view.title)
+    } else {
+        view.title.clone()
+    };
     let widget = Paragraph::new(text)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(view.title.clone())
+                .title(title)
                 .style(Style::default().fg(Color::Yellow)),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(Clear, rect);
     frame.render_widget(widget, rect);
+
+    // A marker in the bottom border says when lines are still hidden
+    // below, so a long request never looks like it ends at the border.
+    if view.more_below() {
+        let hint = " more below ";
+        let hint_width = hint.chars().count() as u16;
+        if rect.width > hint_width + 2 && rect.height > 0 {
+            let at = Rect {
+                x: rect.x + rect.width.saturating_sub(hint_width + 1),
+                y: rect.y + rect.height.saturating_sub(1),
+                width: hint_width,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(Color::Yellow)),
+                at,
+            );
+        }
+    }
 }
 
-fn render_popup(frame: &mut Frame, area: Rect, popup: &Popup) {
+fn render_popup(frame: &mut Frame, area: Rect, popup: &mut Popup) {
     match popup {
         Popup::Approval(approval) => {
-            render_detail_view(frame, area, &approval.view);
+            render_detail_view(frame, area, &mut approval.view);
             return;
         }
         Popup::LogDetail(view) => {
@@ -1047,9 +1211,12 @@ mod tests {
             tool: "execute_luau".to_owned(),
             arguments: vec![
                 "{".to_owned(),
-                "  \"code\": \"print('hi')\"".to_owned(),
+                "  \"code\":".to_owned(),
+                "    local part = Instance.new(\"Part\")".to_owned(),
+                "    print('hi')".to_owned(),
                 "}".to_owned(),
             ],
+            luau_lines: vec![2, 3],
             timeout_secs: 60,
         }
     }
@@ -1219,6 +1386,10 @@ mod tests {
         if let Some(Popup::Approval(popup)) = &mut app.popup {
             popup.opened_at = Instant::now() - Duration::from_secs(1);
         }
+        // Allow needs every line to have been on screen, so draw the
+        // popup once first, the way the loop does.
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Char('a')), None);
+        draw(&mut app);
         assert_eq!(
             on_key(&mut app, crossterm::event::KeyCode::Char('a')),
             Some(AppAction::ApproveCall)
@@ -1227,6 +1398,265 @@ mod tests {
             on_key(&mut app, crossterm::event::KeyCode::Char('d')),
             Some(AppAction::DenyCall)
         );
+    }
+
+    /// A detail view with far more lines than the popup can show.
+    fn long_record() -> CallRecord {
+        let mut arguments: Vec<String> = vec!["{".to_owned(), "  \"code\":".to_owned()];
+        for index in 0..80 {
+            arguments.push(format!("    local v{index} = {index}"));
+        }
+        arguments.push("}".to_owned());
+        CallRecord {
+            summary: "execute_luau".to_owned(),
+            tool: "execute_luau".to_owned(),
+            arguments,
+            result: vec!["done".to_owned()],
+            is_error: false,
+            not_sent: false,
+            outcome: "agent to Studio, ok".to_owned(),
+        }
+    }
+
+    #[test]
+    fn approval_popup_shows_luau_as_highlighted_lines() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.set_approval(Some((approval_request(1), Duration::from_secs(60))));
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(&mut app, frame))
+            .expect("draw");
+        // The script is real lines, not one JSON string with \n in it,
+        // and the keyword and string are colored on screen.
+        let buffer = terminal.backend().buffer().clone();
+        let mut plain = String::new();
+        let mut colored = 0usize;
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                plain.push_str(cell.symbol());
+                if cell.style().fg == Some(Color::Magenta) || cell.style().fg == Some(Color::Green)
+                {
+                    colored += 1;
+                }
+            }
+            plain.push('\n');
+        }
+        assert!(
+            plain.contains("local part = Instance.new(\"Part\")"),
+            "{plain}"
+        );
+        assert!(plain.contains("print('hi')"), "{plain}");
+        assert!(!plain.contains("\\n"), "{plain}");
+        assert!(colored > 10, "expected highlighted cells, got {colored}");
+    }
+
+    #[test]
+    fn detail_view_scrolls_by_wrapped_row_and_keeps_the_end_reachable() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.push_call(long_record());
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Enter),
+            Some(AppAction::OpenLogEntry(0))
+        );
+        let first = draw(&mut app);
+        assert!(first.contains("more below"), "{first}");
+        assert!(first.contains("local v0 = 0"), "{first}");
+        // PageDown moves a whole screen of wrapped rows, not ten logical
+        // lines, and says when it is at the end.
+        let mut screens = 0;
+        let mut text = first;
+        while text.contains("more below") && screens < 40 {
+            on_key(&mut app, crossterm::event::KeyCode::PageDown);
+            text = draw(&mut app);
+            screens += 1;
+        }
+        assert!(screens > 1, "expected more than one screen, got {screens}");
+        let end = draw(&mut app);
+        assert!(end.contains("done"), "last line not reachable: {end}");
+        assert!(!end.contains("more below"), "{end}");
+
+        // One step up and the marker is back, so the scroll really moved
+        // a single row rather than a page.
+        on_key(&mut app, crossterm::event::KeyCode::Up);
+        let one_up = draw(&mut app);
+        assert!(one_up.contains("more below"), "{one_up}");
+        // A wrapped line is reachable: a very long single argument line
+        // shows its tail after scrolling down.
+        let mut long = CallRecord::refused("summary", "echo", "reason", "denied");
+        long.result = vec![format!("start {}", "w".repeat(600) + " tailend")];
+        let mut app = App::new("0.1.0".to_owned());
+        app.push_call(long);
+        on_key(&mut app, crossterm::event::KeyCode::Enter);
+        let _ = draw(&mut app);
+        let mut seen_tail = false;
+        for _ in 0..30 {
+            on_key(&mut app, crossterm::event::KeyCode::PageDown);
+            if draw(&mut app).contains("tailend") {
+                seen_tail = true;
+                break;
+            }
+        }
+        assert!(
+            seen_tail,
+            "wrapped text past the popup height was unreachable"
+        );
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_a_detail_view() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.push_call(long_record());
+        on_key(&mut app, crossterm::event::KeyCode::Enter);
+        let _ = draw(&mut app);
+        let before = match &app.popup {
+            Some(Popup::LogDetail(view)) => view.scroll,
+            _ => panic!("detail popup"),
+        };
+        let wheel = |app: &mut App, kind: crossterm::event::MouseEventKind| {
+            on_mouse(
+                app,
+                crossterm::event::MouseEvent {
+                    kind,
+                    column: 10,
+                    row: 10,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                },
+            )
+        };
+        wheel(&mut app, crossterm::event::MouseEventKind::ScrollDown);
+        wheel(&mut app, crossterm::event::MouseEventKind::ScrollDown);
+        let after = match &app.popup {
+            Some(Popup::LogDetail(view)) => view.scroll,
+            _ => panic!("detail popup"),
+        };
+        assert_eq!(after, before + 2);
+        wheel(&mut app, crossterm::event::MouseEventKind::ScrollUp);
+        let back = match &app.popup {
+            Some(Popup::LogDetail(view)) => view.scroll,
+            _ => panic!("detail popup"),
+        };
+        assert_eq!(back, before + 1);
+    }
+
+    #[test]
+    fn allow_is_disabled_until_the_end_of_a_long_request_has_been_on_screen() {
+        let mut app = App::new("0.1.0".to_owned());
+        let mut request = approval_request(1);
+        request.arguments = vec!["{".to_owned(), "  \"code\":".to_owned()]
+            .into_iter()
+            .chain((0..80).map(|i| format!("    local v{i} = {i}")))
+            .chain(["}".to_owned()])
+            .collect();
+        request.luau_lines = (2..82).collect();
+        app.set_approval(Some((request, Duration::from_secs(60))));
+        // Past the input grace, but the popup is drawn and the end is
+        // still below the fold.
+        if let Some(Popup::Approval(popup)) = &mut app.popup {
+            popup.opened_at = Instant::now() - Duration::from_secs(1);
+        }
+        let first = draw(&mut app);
+        assert!(first.contains("scroll to the end"), "{first}");
+        assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Char('a')), None);
+        // Deny is always there.
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('d')),
+            Some(AppAction::DenyCall)
+        );
+
+        // Scroll to the end: the footer changes and Allow works.
+        for _ in 0..40 {
+            on_key(&mut app, crossterm::event::KeyCode::PageDown);
+            let text = draw(&mut app);
+            if !text.contains("scroll to the end") {
+                break;
+            }
+        }
+        let last = draw(&mut app);
+        assert!(last.contains("A allow"), "{last}");
+        assert!(!last.contains("scroll to the end"), "{last}");
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('a')),
+            Some(AppAction::ApproveCall)
+        );
+
+        // A countdown tick does not send the reader to the top or lock
+        // Allow again.
+        let scroll_before = match &app.popup {
+            Some(Popup::Approval(popup)) => popup.view.scroll,
+            _ => panic!("approval popup"),
+        };
+        app.set_approval(Some((approval_request(1), Duration::from_secs(59))));
+        let _ = draw(&mut app);
+        let scroll_after = match &app.popup {
+            Some(Popup::Approval(popup)) => popup.view.scroll,
+            _ => panic!("approval popup"),
+        };
+        assert_eq!(scroll_after, scroll_before);
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Char('a')),
+            Some(AppAction::ApproveCall)
+        );
+    }
+
+    #[test]
+    fn permissions_list_scrolls_to_tools_past_the_window() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.tab = Tab::Permissions;
+        app.permission_rows = (0..40)
+            .map(|index| PermissionRow {
+                tool: format!("tool-{index:02}"),
+                rule: Rule::Ask,
+            })
+            .collect();
+        let first = draw(&mut app);
+        assert!(first.contains("tool-00"), "{first}");
+        assert!(first.contains("of 40"), "{first}");
+        assert!(!first.contains("tool-39"), "{first}");
+
+        // The keyboard reaches every row, and the list follows.
+        for _ in 0..39 {
+            on_key(&mut app, crossterm::event::KeyCode::Down);
+        }
+        assert_eq!(app.permission_selected, 39);
+        let end = draw(&mut app);
+        assert!(end.contains("tool-39"), "{end}");
+        assert!(!end.contains("tool-00"), "{end}");
+        assert_eq!(
+            on_key(&mut app, crossterm::event::KeyCode::Right),
+            Some(AppAction::CycleRule("tool-39".to_owned()))
+        );
+
+        // A click on a visible row picks the tool that row shows, and
+        // the wheel scrolls the list without moving the selection.
+        let _ = draw(&mut app);
+        let rows_area = app.permission_rows_area;
+        let click_row = rows_area.y + 1 + 1;
+        let _ = on_mouse(
+            &mut app,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rows_area.x + 2,
+                row: click_row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        let expected = app.permission_window_start + 1;
+        assert_eq!(app.permission_selected, expected);
+
+        let start = app.permission_window_start;
+        let _ = on_mouse(
+            &mut app,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::ScrollUp,
+                column: rows_area.x + 2,
+                row: rows_area.y + 2,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.permission_window_start, start - 1);
+        assert_eq!(app.permission_selected, expected);
     }
 
     #[test]

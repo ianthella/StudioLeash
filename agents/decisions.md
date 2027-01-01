@@ -566,3 +566,66 @@ Append only. Each entry: date or phase, decision, why. Include failures.
   file test, the rules persistence test across a restart, and the
   rejection of invisible and bidirectional characters in a
   registration name.
+
+## Phase 4 follow up: the review fixes
+
+The owner reviewed phase 4 and asked for five fixes. All five are in.
+
+- Detail lines are structured now: `DetailLine { text, luau }`. A
+  string argument is expanded into the lines it really is, and a value
+  that looks like Luau is marked so both the approval popup and the
+  log detail view draw it with `markup::highlight_luau`. Before this,
+  `highlighted_argument_lines` was only called by a test and the popup
+  showed an `execute_luau` script as one JSON string with `\n` in it.
+  JSON escaping of the script is gone: the code is shown as code, and
+  Copy copies the same expanded lines.
+- The detail view wraps its own text row by row (`DetailView::body`)
+  instead of letting the widget wrap, so a scroll of one moves one
+  screen row and text that wraps past the popup height is reachable.
+  Wheel, PageUp, PageDown, Home and End all work, the title says
+  `(more above)` and the bottom border says `more below` while rows are
+  hidden, and `DetailView::saw_end` gates Allow: the key does nothing
+  until the last row has been on screen, and the footer says so. A
+  countdown tick rebuilds the view but carries the scroll and the
+  `saw_end` state over, so a tick neither jumps to the top nor locks
+  Allow again. Scrolling is not a decision, so the wheel works during
+  the input grace period; keys that decide do not.
+- `cap_result_lines` is applied in `Bridge::record`, the one place a
+  call record is made, so stored results are capped. It is not applied
+  to approval text: `describe_request` describes the whole request, and
+  a test describes a 4000 line script and checks every line is there.
+- The Permissions tab scrolls. `permission_window_start` and
+  `permission_visible_rows` are set by the render, the window follows
+  the selection, the title reads `Tools 1-18 of 40` when rows are out of
+  view, PageUp and PageDown move a screen and the wheel scrolls without
+  moving the selection. A mouse click now maps through the window, so it
+  picks the tool the row actually shows. Before this, a click ignored
+  the window and a tool past the window height could not be selected.
+- New integration test `a_client_that_disconnects_while_approval_waits_never_runs_when_allowed`:
+  the agent sends an Ask call, drops its socket while the approval is
+  still waiting, and then the console types `allow`. It checks the
+  console prints the cancellation, the late `allow` says no tool call is
+  waiting, a later call still works, and no sleep line ever appears in
+  the log. It was verified against a deliberately broken build (wait
+  guard and `context.ct.cancelled()` both removed) and failed there after
+  the 45 second console wait, so the test can tell the difference.
+- Added `unicode-width` as a direct dependency for display width in the
+  wrapping. It was already in the tree through ratatui, so there is
+  nothing new to download or audit.
+- A drawing detail worth knowing for future tests: `TestBackend::buffer()`
+  only shows styles when the `underline-color` feature of ratatui is on,
+  which the test build enables, so the new tests check highlighted cells
+  and colors through the real `Terminal::draw` path.
+
+### Failures this follow up
+
+- The grace period test broke as soon as Allow was gated on `saw_end`:
+  it pressed `a` without ever drawing the popup, so nothing had been on
+  screen. Fixed by drawing once before pressing the key, which is what
+  the real loop does.
+- The mouse wheel did nothing while a detail popup was open, because
+  `on_mouse` returned early for any popup. Scrolling now works for
+  popups and still cannot approve anything.
+- The first `arguments_detail_lines` rewrite kept a leftover helper and
+  an unused binding; the shape was rewritten properly rather than
+  patched, and clippy caught the needless borrow in the new tests.

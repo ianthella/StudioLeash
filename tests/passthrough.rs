@@ -1466,3 +1466,61 @@ fn kick_cancels_a_waiting_approval_and_it_never_runs_later() {
     let line = wait_for_stdout(&server, |line| line.contains("No tool call is waiting"));
     assert!(line.contains("No tool call is waiting"), "{line}");
 }
+
+#[test]
+fn a_client_that_disconnects_while_approval_waits_never_runs_when_allowed() {
+    // The rules ask for the sleep tool. The agent sends the call and
+    // drops its connection while the approval is still waiting. The
+    // waiting approval must be cancelled at once, and a later typed
+    // allow must not run anything.
+    let server = spawn_server_allowing("ask-disconnect", &[("echo", "allow"), ("sleep", "ask")]);
+    register_and_accept(&server, "gone-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let address = server.address();
+    let session = server.session_token();
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {"name": "sleep", "arguments": {"ms": 4000}}
+    });
+    {
+        let mut stream = TcpStream::connect(&address).expect("connect to studioleash");
+        let body = payload.to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {session}\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).expect("write request");
+        stream.flush().expect("flush request");
+        // Wait until the call is really waiting for approval, then drop
+        // the socket without reading the reply.
+        let waiting = wait_for_stdout(&server, |line| line.contains("asks for permission"));
+        assert!(waiting.contains("sleep"), "{waiting}");
+    }
+
+    // Dropping the socket cancelled the wait. The line proving it is
+    // the bridge's own record, which prints once the handler returns.
+    let cancelled = wait_for_stdout(&server, |line| line.contains("approval cancelled"));
+    assert!(cancelled.contains("sleep"), "{cancelled}");
+
+    // A typed allow afterwards finds nothing to approve, and Studio is
+    // never asked to run the call.
+    std::thread::sleep(Duration::from_millis(700));
+    console_command(&server, "allow");
+    let line = wait_for_stdout(&server, |line| line.contains("No tool call is waiting"));
+    assert!(line.contains("No tool call is waiting"), "{line}");
+
+    // A new call is not blocked by the dropped one and runs normally,
+    // and no sleep line ever appears in the log.
+    initialize(&server, None);
+    let echoed = call(&server, 22, "echo", json!({"text": "still here"}));
+    assert_eq!(result_text(&echoed), "still here");
+    let seen = server.seen.lock().expect("seen lock");
+    let ran = seen
+        .iter()
+        .find(|line| line.contains("| sleep") || line.contains("sleep |"));
+    assert!(ran.is_none(), "the dropped call ran: {ran:?}");
+}

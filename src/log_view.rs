@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::text::{Line, Span};
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, ResourceContents};
+use unicode_width::UnicodeWidthChar;
 
 use crate::markup;
 
@@ -300,26 +301,100 @@ pub fn cap_result_lines(lines: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// Lines for the arguments object: pretty printed JSON, sanitized.
-pub fn arguments_lines(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    markup::display_lines(
-        &serde_json::to_string_pretty(arguments)
-            .unwrap_or_else(|_| "{\"error\": \"arguments could not be shown\"}".to_owned()),
-    )
+/// One line of the detail view before it is wrapped to the terminal
+/// width: its text, and whether it carries Luau worth highlighting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailLine {
+    pub text: String,
+    pub luau: bool,
 }
 
-/// Highlighted lines for a single string argument when it looks like
-/// Luau, plain text otherwise. Used by the detail view and the approval
-/// popup.
-pub fn highlighted_argument_lines(text: &str) -> Vec<Line<'static>> {
-    if markup::looks_like_luau(text) {
-        markup::highlight_luau(text)
-    } else {
-        markup::display_lines(text)
-            .into_iter()
-            .map(Line::from)
-            .collect()
+impl DetailLine {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            luau: false,
+        }
     }
+}
+
+/// A string argument is shown as its own real lines, with Luau
+/// highlighting when the text looks like Luau. Used by the detail view
+/// and the approval popup for the string values of the arguments.
+pub fn highlighted_argument_lines(text: &str) -> Vec<DetailLine> {
+    let luau = markup::looks_like_luau(text);
+    markup::display_lines(text)
+        .into_iter()
+        .map(|line| DetailLine { text: line, luau })
+        .collect()
+}
+
+/// Turn the arguments object into detail lines, one real line per
+/// argument line. A string value is expanded: a multi-line value such
+/// as `execute_luau` code becomes the lines it actually is, marked for
+/// Luau highlighting, instead of one JSON string full of `\n` escapes.
+/// Everything else stays pretty printed JSON, plain. Nothing is
+/// truncated here: an approval shows the whole request.
+pub fn arguments_detail_lines(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<DetailLine> {
+    let mut lines: Vec<DetailLine> = vec![DetailLine::plain("{")];
+    let entries: Vec<(&String, &serde_json::Value)> = arguments.iter().collect();
+    for (index, (key, value)) in entries.iter().enumerate() {
+        let comma = if index + 1 == entries.len() { "" } else { "," };
+        let safe_key = markup::sanitize(key);
+        match value {
+            serde_json::Value::String(text) => {
+                let body = markup::display_lines(text);
+                let luau = markup::looks_like_luau(text);
+                if body.len() <= 1 {
+                    let one = body.first().cloned().unwrap_or_default();
+                    lines.push(DetailLine {
+                        text: format!("  \"{safe_key}\": \"{one}\"{comma}"),
+                        luau: false,
+                    });
+                } else {
+                    lines.push(DetailLine::plain(format!("  \"{safe_key}\":")));
+                    for line in body {
+                        lines.push(DetailLine {
+                            text: format!("    {line}"),
+                            luau,
+                        });
+                    }
+                    if !comma.is_empty() {
+                        lines.push(DetailLine::plain("    ,"));
+                    }
+                }
+            }
+            other => {
+                let printed = serde_json::to_string_pretty(other)
+                    .unwrap_or_else(|_| "\"arguments could not be shown\"".to_owned());
+                let body = markup::display_lines(&printed);
+                let total = body.len();
+                for (offset, line) in body.into_iter().enumerate() {
+                    let tail = if offset + 1 == total { comma } else { "" };
+                    let prefix = if offset == 0 { "" } else { "  " };
+                    let head = if offset == 0 {
+                        format!("  \"{safe_key}\": ")
+                    } else {
+                        prefix.to_owned()
+                    };
+                    lines.push(DetailLine::plain(format!("{head}{line}{tail}")));
+                }
+            }
+        }
+    }
+    lines.push(DetailLine::plain("}"));
+    lines
+}
+
+/// The arguments object as plain display lines, for the call records
+/// the detail view shows.
+pub fn arguments_lines(arguments: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    arguments_detail_lines(arguments)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
 }
 
 /// The detail view: a title, a body, and Copy and Back. Opening a log
@@ -327,94 +402,204 @@ pub fn highlighted_argument_lines(text: &str) -> Vec<Line<'static>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailView {
     pub title: String,
-    pub lines: Vec<String>,
+    /// Logical lines. Each one wraps to as many rows as the width needs.
+    pub lines: Vec<DetailLine>,
     /// What Copy puts on the clipboard. Never contains base64: images
     /// are placeholders there too.
     pub copy_text: String,
+    /// First wrapped row shown, so scrolling by row can reach text that
+    /// wraps past the popup height.
     pub scroll: usize,
     /// True when the view is an approval popup, so the copy label and
     /// the key hints match.
     pub approval: bool,
+    /// Set by the last render: how many wrapped rows the body has, and
+    /// how many of them fit. Used to clamp the scroll and to decide
+    /// whether an approval may be given yet.
+    pub rows: usize,
+    pub visible_rows: usize,
+    /// True once the last wrapped row has been on screen, so Allow is
+    /// not offered before the whole request has been looked at.
+    pub saw_end: bool,
 }
 
 impl DetailView {
-    /// Build a detail view for a call record.
-    pub fn for_call(record: &CallRecord, title: &str) -> Self {
-        let mut lines: Vec<String> = Vec::new();
-        lines.push(format!("Tool: {}", markup::sanitize(&record.tool)));
-        lines.push(format!("Outcome: {}", markup::sanitize(&record.outcome)));
-        lines.push(String::new());
-        lines.push("Arguments:".to_owned());
-        if record.arguments.is_empty() {
-            lines.push("  (none)".to_owned());
-        } else {
-            for line in &record.arguments {
-                lines.push(format!("  {line}"));
-            }
-        }
-        lines.push(String::new());
-        lines.push(if record.is_error {
-            "Result (error):".to_owned()
-        } else {
-            "Result:".to_owned()
-        });
-        if record.result.is_empty() {
-            lines.push("  (empty)".to_owned());
-        } else {
-            for line in &record.result {
-                lines.push(format!("  {line}"));
-            }
-        }
-        let copy_text = lines.join("\n");
+    fn new(title: String, lines: Vec<DetailLine>, approval: bool) -> Self {
+        let copy_text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         Self {
-            title: markup::sanitize(title),
+            title: markup::sanitize(&title),
             lines,
             copy_text,
             scroll: 0,
-            approval: false,
+            approval,
+            rows: 0,
+            visible_rows: 0,
+            saw_end: false,
         }
+    }
+
+    /// Build a detail view for a call record, with the record's own
+    /// lines marked for Luau highlighting where they look like Luau.
+    pub fn for_call(record: &CallRecord, title: &str) -> Self {
+        let mut lines: Vec<DetailLine> = Vec::new();
+        lines.push(DetailLine::plain(format!(
+            "Tool: {}",
+            markup::sanitize(&record.tool)
+        )));
+        lines.push(DetailLine::plain(format!(
+            "Outcome: {}",
+            markup::sanitize(&record.outcome)
+        )));
+        lines.push(DetailLine::plain(""));
+        lines.push(DetailLine::plain("Arguments:"));
+        if record.arguments.is_empty() {
+            lines.push(DetailLine::plain("  (none)"));
+        } else {
+            for line in &record.arguments {
+                let text = format!("  {line}");
+                let luau = markup::looks_like_luau(&text);
+                lines.push(DetailLine { text, luau });
+            }
+        }
+        lines.push(DetailLine::plain(""));
+        lines.push(DetailLine::plain(if record.is_error {
+            "Result (error):"
+        } else {
+            "Result:"
+        }));
+        if record.result.is_empty() {
+            lines.push(DetailLine::plain("  (empty)"));
+        } else {
+            for line in &record.result {
+                lines.push(DetailLine::plain(format!("  {line}")));
+            }
+        }
+        Self::new(title.to_owned(), lines, false)
     }
 
     /// Build a detail view for an approval popup: the same view, with
-    /// the countdown line on top.
-    pub fn for_approval(tool: &str, arguments: &[String], countdown: &str, note: &str) -> Self {
-        let mut lines: Vec<String> = Vec::new();
-        lines.push(format!(
+    /// the countdown line on top. `arguments` are the argument lines
+    /// already expanded from the request, so a Luau argument is shown as
+    /// highlighted code lines.
+    pub fn for_approval(tool: &str, arguments: &[DetailLine], countdown: &str, note: &str) -> Self {
+        let mut lines: Vec<DetailLine> = Vec::new();
+        lines.push(DetailLine::plain(format!(
             "Tool: {} asks for permission. Denies itself in {countdown}.",
             markup::sanitize(tool)
-        ));
-        lines.push(note.to_owned());
-        lines.push(String::new());
-        lines.push("Arguments:".to_owned());
+        )));
+        lines.push(DetailLine::plain(markup::sanitize(note)));
+        lines.push(DetailLine::plain(""));
+        lines.push(DetailLine::plain("Arguments:"));
         if arguments.is_empty() {
-            lines.push("  (none)".to_owned());
+            lines.push(DetailLine::plain("  (none)"));
         } else {
             for line in arguments {
-                lines.push(format!("  {line}"));
+                lines.push(DetailLine {
+                    text: format!("  {}", line.text),
+                    luau: line.luau,
+                });
             }
         }
-        let copy_text = lines.join("\n");
-        Self {
-            title: "Approve tool call".to_owned(),
-            lines,
-            copy_text,
-            scroll: 0,
-            approval: true,
-        }
+        Self::new("Approve tool call".to_owned(), lines, true)
     }
 
+    /// Scroll by wrapped rows, clamped to the rows there are.
     pub fn scroll_by(&mut self, delta: i32) {
-        let max = self.lines.len().saturating_sub(1);
-        self.scroll = (self.scroll as i32 + delta).clamp(0, max as i32) as usize;
+        let max = self.max_scroll();
+        let next = self.scroll as i64 + i64::from(delta);
+        self.scroll = next.clamp(0, max as i64) as usize;
     }
 
-    pub fn visible(&self) -> Vec<Line<'static>> {
-        self.lines
-            .iter()
+    pub fn page(&self) -> usize {
+        self.visible_rows.max(1)
+    }
+
+    pub fn max_scroll(&self) -> usize {
+        let page = self.page();
+        self.rows.saturating_sub(page)
+    }
+
+    /// True when rows below the window are still hidden.
+    pub fn more_below(&self) -> bool {
+        self.scroll + self.page() < self.rows
+    }
+
+    /// True when the window is not at the top.
+    pub fn more_above(&self) -> bool {
+        self.scroll > 0
+    }
+
+    /// The logical lines as text, for tests and Copy.
+    pub fn text(&self) -> String {
+        self.copy_text.clone()
+    }
+
+    /// Draw the body into `height` rows at `width` columns. Wrapping is
+    /// done here rather than by the terminal widget, so a scroll of one
+    /// always moves exactly one screen row.
+    pub fn body(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let width = width.max(1) as usize;
+        let height = height.max(1) as usize;
+        let mut rendered: Vec<Line<'static>> = Vec::new();
+        for line in &self.lines {
+            if line.luau {
+                let highlighted = markup::highlight_luau(&line.text);
+                for piece in highlighted {
+                    rendered.extend(row_wrap(piece, width));
+                }
+            } else {
+                rendered.extend(row_wrap(Line::from(Span::raw(line.text.clone())), width));
+            }
+        }
+        self.rows = rendered.len();
+        self.visible_rows = height;
+        if self.scroll > self.max_scroll() {
+            self.scroll = self.max_scroll();
+        }
+        if self.scroll + height >= self.rows {
+            self.saw_end = true;
+        }
+        rendered
+            .into_iter()
             .skip(self.scroll)
-            .map(|line| Line::from(Span::raw(line.clone())))
+            .take(height)
             .collect()
     }
+}
+
+/// Wrap one styled line into rows of at most `width` columns, keeping
+/// each span's style. A word longer than the width is split, so no row
+/// is ever wider than the terminal.
+fn row_wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    let width = width.max(1);
+    for span in line.spans {
+        let style = span.style;
+        let mut chunk = String::new();
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                if !chunk.is_empty() {
+                    current.push(Span::styled(std::mem::take(&mut chunk), style));
+                }
+                rows.push(Line::from(std::mem::take(&mut current)));
+                used = 0;
+            }
+            chunk.push(c);
+            used += w;
+        }
+        if !chunk.is_empty() {
+            current.push(Span::styled(chunk, style));
+        }
+    }
+    rows.push(Line::from(current));
+    rows
 }
 
 /// A short local timestamp for log lines. UTC, because the log is a
@@ -564,7 +749,7 @@ mod tests {
             outcome: "agent to Studio, ok".to_owned(),
         };
         let view = DetailView::for_call(&record, "Call detail");
-        let text = view.lines.join("\n");
+        let text = view.text();
         assert!(text.contains("Tool: execute_luau"), "{text}");
         assert!(text.contains("print('hi')"), "{text}");
         assert!(text.contains("Result:"), "{text}");
@@ -577,11 +762,11 @@ mod tests {
     fn approval_view_uses_the_same_view_with_a_countdown() {
         let view = DetailView::for_approval(
             "execute_luau",
-            &["{\n  \"code\": \"print('hi')\"\n}".to_owned()],
+            &highlighted_argument_lines("print('hi')"),
             "58s",
             "Allow (A), Deny (D).",
         );
-        let text = view.lines.join("\n");
+        let text = view.text();
         assert!(text.contains("execute_luau asks for permission"), "{text}");
         assert!(text.contains("Denies itself in 58s"), "{text}");
         assert!(text.contains("print('hi')"), "{text}");
@@ -589,20 +774,86 @@ mod tests {
         assert!(view.approval);
     }
 
-    #[test]
-    fn a_single_string_argument_that_is_luau_gets_highlighted() {
-        let lines = highlighted_argument_lines("local part = Instance.new(\"Part\")");
-        let styled = lines
+    fn styled_text(view: &mut DetailView) -> (String, bool) {
+        let rows = view.body(80, 200);
+        let text: String = rows
             .iter()
-            .flat_map(|line| line.spans.iter())
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let styled = rows
+            .iter()
+            .flat_map(|row| row.spans.iter())
             .any(|span| span.style != ratatui::style::Style::default());
-        assert!(styled, "expected highlighted spans");
+        (text, styled)
+    }
 
-        let plain = highlighted_argument_lines("{\"just\": \"json\"}");
-        assert!(plain
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .all(|span| span.style == ratatui::style::Style::default()));
+    #[test]
+    fn a_luau_argument_is_shown_as_highlighted_lines() {
+        // One string argument carrying several lines of Luau becomes the
+        // lines it really is, marked for highlighting.
+        let arguments = json!({"code": "local part = Instance.new(\"Part\")\npart.Parent = workspace\nprint(part)"})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        let luau: Vec<&DetailLine> = lines.iter().filter(|line| line.luau).collect();
+        assert_eq!(luau.len(), 3, "{lines:#?}");
+        assert!(
+            luau[0].text.contains("local part = Instance.new(\"Part\")"),
+            "{luau:#?}"
+        );
+        assert!(
+            luau[1].text.contains("part.Parent = workspace"),
+            "{luau:#?}"
+        );
+        // No JSON escaping and no join of the whole script onto one line.
+        assert!(!luau[0].text.contains("\\n"), "{luau:#?}");
+
+        let mut view =
+            DetailView::for_approval("execute_luau", &lines, "58s", "Allow (A), Deny (D).");
+        let (text, styled) = styled_text(&mut view);
+        assert!(styled, "expected highlighted spans: {text}");
+        assert!(text.contains("local part = Instance.new"), "{text}");
+
+        // Plain JSON numbers and booleans stay plain.
+        let arguments = json!({"count": 3, "flag": true})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        assert!(lines.iter().all(|line| !line.luau), "{lines:#?}");
+        let mut view = DetailView::for_approval("echo", &lines, "58s", "Allow (A).");
+        let (text, styled) = styled_text(&mut view);
+        assert!(!styled, "expected no styles: {text}");
+        assert!(text.contains("\"count\": 3"), "{text}");
+    }
+
+    #[test]
+    fn a_single_line_string_argument_stays_on_one_line() {
+        let arguments = json!({"text": "hello leash"})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(text, vec!["{", "  \"text\": \"hello leash\"", "}"]);
+    }
+
+    #[test]
+    fn a_long_result_is_cut_when_it_is_stored_but_not_when_it_is_approved() {
+        // The stored copy is capped; the approval text is not.
+        let big = "y".repeat(MAX_RESULT_CHARS + 1000);
+        let stored = cap_result_lines(markup::display_lines(&big));
+        assert!(stored.last().expect("last").contains("result too long"));
+        let lines = highlighted_argument_lines(&big);
+        let joined: usize = lines.iter().map(|line| line.text.chars().count()).sum();
+        assert_eq!(joined, big.chars().count());
     }
 
     #[test]

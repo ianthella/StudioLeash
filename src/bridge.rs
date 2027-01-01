@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use crate::approval::{
     self, ApprovalHandle, ApprovalOutcome, ApprovalWaitGuard, AskOutcome, ASK_TIMEOUT_CAP,
 };
-use crate::log_view::{arguments_lines, response_lines, CallRecord};
+use crate::log_view::{arguments_lines, cap_result_lines, response_lines, CallRecord};
 use crate::markup;
 use crate::permissions::{Rule, RuleStore};
 use crate::studio::{UpstreamClient, ENABLE_HINT};
@@ -157,7 +157,10 @@ impl Bridge {
     }
 
     /// Build the record for a call so the log and the detail view show
-    /// the same arguments and result the agent saw.
+    /// the same arguments and result the agent saw. The stored result
+    /// is capped here, at the one place a record is made, so a huge
+    /// result cannot grow the record store. The agent still gets the
+    /// full result: only the stored copy is cut, and the cut says so.
     fn record(
         &self,
         summary: String,
@@ -176,7 +179,7 @@ impl Bridge {
             summary: markup::sanitize(&summary),
             tool: markup::sanitize(&request.name),
             arguments,
-            result,
+            result: cap_result_lines(result),
             is_error,
             not_sent,
             outcome,
@@ -594,6 +597,64 @@ mod tests {
 
         let deny_bridge = bridge(rules_with("execute_luau", Rule::Deny));
         assert_eq!(deny_bridge.rule_for("execute_luau"), Rule::Deny);
+    }
+
+    #[test]
+    fn stored_results_are_capped_but_an_approval_text_is_not() {
+        // A huge result does not grow the record store: the stored copy
+        // is cut with a note, at the one place a record is made.
+        let request = CallToolRequestParams::new("echo");
+        let huge: Vec<String> = (0..6000)
+            .map(|i| format!("{i} {}", "x".repeat(120)))
+            .collect();
+        let bridge = bridge(rules_with("echo", Rule::Allow));
+        let record = bridge.record(
+            "echo".to_owned(),
+            &request,
+            "agent to Studio, ok".to_owned(),
+            huge.clone(),
+            false,
+            false,
+        );
+        let stored: usize = record.result.iter().map(|line| line.chars().count()).sum();
+        assert!(record.result.len() < huge.len(), "{}", record.result.len());
+        assert!(stored <= crate::log_view::MAX_RESULT_CHARS, "{stored}");
+        assert!(record
+            .result
+            .last()
+            .expect("last")
+            .contains("result too long to show here"));
+
+        // What an approval shows is the whole request, never a capped
+        // copy: a long script is described line for line.
+        let script: String = (0..4000)
+            .map(|i| format!("local v{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut params = CallToolRequestParams::new("execute_luau");
+        params.arguments = Some(
+            serde_json::json!({"code": script})
+                .as_object()
+                .cloned()
+                .expect("object"),
+        );
+        let described = approval::describe_request(&params, Duration::from_secs(60));
+        assert_eq!(
+            described.arguments.len(),
+            4003,
+            "{}",
+            described.arguments.len()
+        );
+        assert_eq!(described.arguments[2].trim(), "local v0 = 0");
+        assert_eq!(described.arguments[4001].trim(), "local v3999 = 3999");
+        assert!(
+            described.luau_lines.contains(&2),
+            "{:?}",
+            described.luau_lines
+        );
+        let joined = described.arguments.join("\n");
+        assert!(!joined.contains("result too long"), "{joined}");
+        assert!(!joined.contains("truncated"), "{joined}");
     }
 
     #[test]

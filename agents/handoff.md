@@ -42,10 +42,24 @@ Phase 4 is implemented and CI is green. Next is phase 5
   still take effect.
 - Log and detail view (`log_view.rs`, `app.rs`): log history capped at
   500 entries and 512 KB, call records capped at 200, a detail popup
-  with the full arguments and result plus Copy and Back (Up/Down
-  select a line, Enter opens it), and the approval popup uses the same
-  view. Image, audio, and binary resource blocks are placeholder lines
+  with the arguments and result plus Copy and Back (Up/Down select a
+  line, Enter opens it), and the approval popup uses the same view.
+  Image, audio, and binary resource blocks are placeholder lines
   everywhere, including the copy text and console output.
+- A detail view wraps its own text, one screen row per row, so Up and
+  Down move one row, PageUp and PageDown a page, Home and End jump, and
+  the wheel scrolls. The title says `(more above)` and the bottom
+  border says `more below` while rows are hidden. Allow in an approval
+  does nothing until the last row has been on screen; Deny is always
+  available.
+- A string argument is expanded to real lines, so `execute_luau` code
+  is shown as code and highlighted in both the approval popup and the
+  detail view. Stored results are capped at 64 KB with a note; an
+  approval's text is never cut.
+- The Permissions tab scrolls: the window follows the selection, the
+  title reads `Tools 1-18 of 40` when rows are out of view, PageUp and
+  PageDown move a screen, the wheel scrolls, and a click maps through
+  the window.
 - Text safety (`markup.rs`): control characters, DEL, C1 controls, zero
   width characters, and bidirectional formatting characters all become
   a visible `?`. Registration rejects names containing any of them. The
@@ -73,11 +87,11 @@ cargo test
 cargo build --release
 ```
 
-Local results this phase: fmt, clippy, 105 unit tests, 18 integration
+Local results this phase: fmt, clippy, 113 unit tests, 19 integration
 tests, and the release build all pass locally (rustup stable 1.101.0;
 the sandbox cargo is 1.85.1, too old for the crate MSRV). The
 integration suite was run ten times in a row and passed each time; the
-full suite five times. Test counts: 105 unit tests and 18 integration
+full suite five times. Test counts: 113 unit tests and 19 integration
 tests. CI status is recorded in `agents/phases/04.md` and the last
 entry of `agents/decisions.md`.
 
@@ -137,6 +151,12 @@ Everything from the phase 3 list still applies. Plus, for this phase:
 7. Close Studio while a call waits for approval: the call is approved
    but cannot be sent, and the result says Studio is not connected with
    the enable hint.
+8. Scroll a long `execute_luau` approval with the wheel and the page
+   keys and confirm Allow stays dead until the end has been on screen,
+   and that the countdown ticking does not send you back to the top.
+9. On the Permissions tab, let Studio list more tools than fit and
+   confirm the list scrolls, the title counts them, and a click picks
+   the tool the row shows.
 
 ## Still untested
 
@@ -157,8 +177,9 @@ Everything needing real Studio, a real tunnel, or Windows itself:
   commands at a real Windows console.
 - The TUI by eye: layout at small sizes, mouse clicks on tabs, buttons,
   permission rows, and log lines, scrollback, the approval popup
-  countdown and its half second input grace, the detail view, and
-  popup stacking (an approval arriving while another popup is up: the
+  countdown and its half second input grace, the detail view scrolling
+  and its more-above and more-below markers, the permission list
+  scrolling, and popup stacking (an approval arriving while another popup is up: the
   request is kept and the popup opens when the other one closes).
 - Clipboard contents on a real desktop (CI is headless).
 - That a real agent's disconnect cancels its waiting approval. The drop
