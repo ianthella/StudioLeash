@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -6,24 +7,64 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceError};
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 
-use crate::studio::UpstreamClient;
+use crate::studio::{UpstreamClient, ENABLE_HINT};
+
+/// How long a Studio call may run before it times out. A hung call must
+/// not hold the one-call gate forever.
+pub const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Shared handle to the current Studio connection. None means Studio is
+/// down. The supervisor swaps in a new connection on retry.
+pub type StudioHandle = Arc<RwLock<Option<Arc<UpstreamClient>>>>;
+
+pub fn new_studio_handle() -> StudioHandle {
+    Arc::new(RwLock::new(None))
+}
+
+fn studio_down_message() -> String {
+    format!("Studio is not connected. {ENABLE_HINT}")
+}
+
+fn timeout_message(tool_timeout: Duration) -> String {
+    format!(
+        "Studio did not answer within {} seconds. The call was not completed. \
+         If Studio is still open, try again. If Studio closed, reopen it, turn on \
+         Enable Studio as MCP server, then press Retry in StudioLeash.",
+        tool_timeout.as_secs()
+    )
+}
 
 /// The downstream MCP server. One instance serves one HTTP request.
 /// It forwards tools/list and tools/call to the single upstream Studio
 /// connection. Tool definitions are never hardcoded here.
 pub struct Bridge {
-    upstream: Arc<UpstreamClient>,
+    upstream: StudioHandle,
     call_gate: Arc<Semaphore>,
+    tool_timeout: Duration,
 }
 
 impl Bridge {
-    pub fn new(upstream: Arc<UpstreamClient>, call_gate: Arc<Semaphore>) -> Self {
+    pub fn new(upstream: StudioHandle, call_gate: Arc<Semaphore>) -> Self {
+        Self::with_timeout(upstream, call_gate, TOOL_CALL_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        upstream: StudioHandle,
+        call_gate: Arc<Semaphore>,
+        tool_timeout: Duration,
+    ) -> Self {
         Self {
             upstream,
             call_gate,
+            tool_timeout,
         }
+    }
+
+    async fn current_upstream(&self) -> Option<Arc<UpstreamClient>> {
+        let guard = self.upstream.read().await;
+        guard.clone().filter(|client| !client.is_closed())
     }
 }
 
@@ -57,10 +98,16 @@ impl ServerHandler for Bridge {
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        self.upstream
-            .list_tools(request)
-            .await
-            .map_err(map_service_error)
+        let Some(upstream) = self.current_upstream().await else {
+            return Err(McpError::internal_error(studio_down_message(), None));
+        };
+        match tokio::time::timeout(self.tool_timeout, upstream.list_tools(request)).await {
+            Ok(result) => result.map_err(map_service_error),
+            Err(_elapsed) => Err(McpError::internal_error(
+                timeout_message(self.tool_timeout),
+                None,
+            )),
+        }
     }
 
     async fn call_tool(
@@ -77,11 +124,31 @@ impl ServerHandler for Bridge {
             )])
             .into());
         };
+        let Some(upstream) = self.current_upstream().await else {
+            tracing::warn!(tool = %tool_name, "tool call while Studio is down");
+            return Ok(
+                CallToolResult::error(vec![ContentBlock::text(studio_down_message())]).into(),
+            );
+        };
         tracing::info!(tool = %tool_name, "tool call");
-        self.upstream.call_tool_once(request).await.map_err(|err| {
-            tracing::warn!(tool = %tool_name, "tool call failed: {err}");
-            map_service_error(err)
-        })
+        // The permit is held across the timeout. On timeout the future is
+        // dropped and the permit drops with it, so the gate is freed and
+        // the next call can proceed.
+        match tokio::time::timeout(self.tool_timeout, upstream.call_tool_once(request)).await {
+            Ok(result) => result.map_err(|err| {
+                tracing::warn!(tool = %tool_name, "tool call failed: {err}");
+                map_service_error(err)
+            }),
+            Err(_elapsed) => {
+                tracing::warn!(tool = %tool_name, "tool call timed out");
+                Ok(
+                    CallToolResult::error(vec![ContentBlock::text(timeout_message(
+                        self.tool_timeout,
+                    ))])
+                    .into(),
+                )
+            }
+        }
     }
 }
 
@@ -93,5 +160,27 @@ mod tests {
     fn log_safe_replaces_control_characters() {
         assert_eq!(log_safe("echo\nrm -rf"), "echo?rm -rf");
         assert_eq!(log_safe("plain_name"), "plain_name");
+    }
+
+    #[test]
+    fn timeout_is_90_seconds() {
+        assert_eq!(TOOL_CALL_TIMEOUT, Duration::from_secs(90));
+    }
+
+    #[test]
+    fn down_and_timeout_messages_say_retry_not_restart() {
+        let down = studio_down_message();
+        let timeout = timeout_message(TOOL_CALL_TIMEOUT);
+        let short_timeout = timeout_message(Duration::from_secs(1));
+        assert!(
+            short_timeout.contains("within 1 seconds"),
+            "{short_timeout}"
+        );
+        for message in [&down, &timeout] {
+            assert!(message.contains("Enable Studio as MCP server"), "{message}");
+            assert!(message.contains("Retry"), "{message}");
+            assert!(!message.to_lowercase().contains("restart"), "{message}");
+        }
+        assert!(timeout.contains("90 seconds"), "{timeout}");
     }
 }

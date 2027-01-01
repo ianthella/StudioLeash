@@ -33,11 +33,25 @@ impl Drop for RunningServer {
     }
 }
 
-fn spawn_server() -> RunningServer {
+fn spawn_server(instance: &str) -> RunningServer {
     let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
+    spawn_server_with(instance, fake, &[])
+}
+
+fn spawn_server_with(instance: &str, studio_program: &str, extra_args: &[&str]) -> RunningServer {
     let main_bin = env!("CARGO_BIN_EXE_studioleash");
+    let mut args: Vec<&str> = vec![
+        "--port",
+        "0",
+        "--no-tui",
+        "--no-tunnel",
+        "--studio-command",
+        studio_program,
+    ];
+    args.extend(extra_args.iter().copied());
     let mut child = Command::new(main_bin)
-        .args(["--port", "0", "--studio-command", fake])
+        .args(&args)
+        .env("STUDIOLEASH_INSTANCE_NAME", instance)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -189,6 +203,27 @@ fn initialize(server: &RunningServer, host: Option<&str>) -> Value {
     value
 }
 
+/// The Studio supervisor connects asynchronously after the HTTP
+/// server starts, so poll tools/list until the fake Studio answers.
+fn wait_for_tools(server: &RunningServer) {
+    let address = server.address();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_status, listed) = post_json(
+            &address,
+            Some(&server.token),
+            None,
+            true,
+            &json!({"jsonrpc": "2.0", "id": 90, "method": "tools/list"}),
+        );
+        if listed["result"]["tools"].is_array() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Studio never came up: {listed}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn call(server: &RunningServer, id: u64, name: &str, arguments: Value) -> Value {
     let address = server.address();
     let payload = json!({
@@ -211,7 +246,7 @@ fn result_text(value: &Value) -> String {
 
 #[test]
 fn bearer_required_tunnel_host_accepted_and_tools_pass_through() {
-    let server = spawn_server();
+    let server = spawn_server("passthrough");
     let init_payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -233,6 +268,7 @@ fn bearer_required_tunnel_host_accepted_and_tools_pass_through() {
 
     // A Cloudflare quick tunnel sends its own Host header. Accept it.
     let initialized = initialize(&server, Some("abc123.trycloudflare.com"));
+    wait_for_tools(&server);
     assert_eq!(initialized["result"]["serverInfo"]["name"], "StudioLeash");
     assert!(initialized["result"]["capabilities"]["tools"].is_object());
 
@@ -268,8 +304,9 @@ fn bearer_required_tunnel_host_accepted_and_tools_pass_through() {
 
 #[test]
 fn overlapping_tool_call_is_rejected() {
-    let server = spawn_server();
+    let server = spawn_server("overlap");
     initialize(&server, None);
+    wait_for_tools(&server);
 
     let first_address = server.address();
     let first_token = server.token.clone();
@@ -304,23 +341,93 @@ fn overlapping_tool_call_is_rejected() {
 }
 
 #[test]
-fn missing_studio_command_exits_with_enable_hint() {
+fn studio_down_keeps_serving_and_says_retry() {
+    let mut server = spawn_server_with("studio-down", "studioleash-nonexistent-command-xyz", &[]);
+    initialize(&server, None);
+
+    // The app stays up with Studio down. Tool calls say what to switch
+    // on and to press Retry, instead of exiting.
+    let echoed = call(&server, 3, "echo", json!({"text": "hello"}));
+    assert_eq!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
+    let text = result_text(&echoed);
+    assert!(text.contains("Enable Studio as MCP server"), "{text}");
+    assert!(text.contains("Retry"), "{text}");
+    assert!(!text.to_lowercase().contains("restart"), "{text}");
+
+    let address = server.address();
+    let (status, listed) = post_json(
+        &address,
+        Some(&server.token),
+        None,
+        true,
+        &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+    );
+    assert_eq!(status, 200, "tools/list: {listed}");
+    let message = listed["error"]["message"]
+        .as_str()
+        .expect("tools/list error message");
+    assert!(message.contains("Enable Studio as MCP server"), "{message}");
+    assert!(message.contains("Retry"), "{message}");
+
+    assert!(
+        server.child.try_wait().expect("try_wait").is_none(),
+        "app must keep running while Studio is down"
+    );
+}
+
+#[test]
+fn hung_tool_call_times_out_and_frees_the_gate() {
+    let server = spawn_server_with(
+        "timeout",
+        env!("CARGO_BIN_EXE_fake_studio_mcp"),
+        &["--tool-timeout-secs", "1"],
+    );
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    // The sleep tool runs for 3 seconds upstream, but the bridge
+    // timeout is 1 second in this test. The call must fail with a
+    // clear timeout error instead of holding the gate forever.
+    let slept = call(&server, 3, "sleep", json!({"ms": 3000}));
+    assert_eq!(slept["result"]["isError"], Value::Bool(true), "{slept}");
+    let text = result_text(&slept);
+    assert!(text.contains("did not answer within 1 seconds"), "{text}");
+    assert!(text.contains("Retry"), "{text}");
+
+    // The gate is free again, so the next call goes through.
+    let echoed = call(&server, 4, "echo", json!({"text": "after timeout"}));
+    assert_ne!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
+    assert_eq!(result_text(&echoed), "after timeout");
+}
+
+#[test]
+fn second_instance_is_rejected() {
+    let server = spawn_server("duplicate-first");
     let main_bin = env!("CARGO_BIN_EXE_studioleash");
+    let fake = env!("CARGO_BIN_EXE_fake_studio_mcp");
     let output = Command::new(main_bin)
         .args([
             "--port",
             "0",
+            "--no-tui",
+            "--no-tunnel",
             "--studio-command",
-            "studioleash-nonexistent-command-xyz",
+            fake,
         ])
+        .env("STUDIOLEASH_INSTANCE_NAME", "duplicate-first")
         .output()
-        .expect("run studioleash");
+        .expect("run second studioleash");
     assert!(!output.status.success(), "must fail: {output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let combined = format!("{stdout}{stderr}");
-    assert!(
-        combined.contains("Enable Studio as MCP server"),
-        "hint missing: {combined}"
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert!(combined.contains("already running"), "{combined}");
+
+    // The first instance is unaffected.
+    initialize(&server, None);
+    wait_for_tools(&server);
+    let echoed = call(&server, 3, "echo", json!({"text": "still up"}));
+    assert_eq!(result_text(&echoed), "still up");
 }

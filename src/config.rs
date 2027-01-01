@@ -4,6 +4,7 @@ use thiserror::Error;
 
 pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_PORT: u16 = 8765;
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -11,6 +12,10 @@ pub struct Config {
     pub port: u16,
     pub studio_command: Option<String>,
     pub studio_args: Vec<String>,
+    pub no_tui: bool,
+    pub no_tunnel: bool,
+    pub cloudflared_command: Option<String>,
+    pub tool_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -20,6 +25,10 @@ impl Default for Config {
             port: DEFAULT_PORT,
             studio_command: None,
             studio_args: Vec::new(),
+            no_tui: false,
+            no_tunnel: false,
+            cloudflared_command: None,
+            tool_timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
         }
     }
 }
@@ -45,6 +54,8 @@ pub enum ConfigError {
     NonLoopbackBind(IpAddr),
     #[error("positional arguments are not supported: {0}")]
     PositionalArgument(String),
+    #[error("invalid tool timeout: {0}")]
+    InvalidToolTimeout(String),
 }
 
 pub const USAGE: &str = "\
@@ -55,6 +66,10 @@ Options:
   --bind <ip>            Loopback IP to bind (default 127.0.0.1)
   --studio-command <path>  Stdio MCP server command to spawn
   --studio-arg <arg>       Extra argument for the Studio command (repeatable)
+  --cloudflared-command <path>  cloudflared binary to use for the tunnel
+  --no-tunnel            Do not start a tunnel
+  --no-tui               Console mode for tests, no TUI
+  --tool-timeout-secs <n>  Tool call timeout in seconds (default 90)
   --help                 Show this help
   --version              Show the version";
 
@@ -105,6 +120,21 @@ impl Config {
                     let value = take_value("--studio-arg")?;
                     config.studio_args.push(value);
                 }
+                "--cloudflared-command" => {
+                    config.cloudflared_command = Some(take_value("--cloudflared-command")?);
+                }
+                "--no-tunnel" => {
+                    config.no_tunnel = true;
+                }
+                "--no-tui" => {
+                    config.no_tui = true;
+                }
+                "--tool-timeout-secs" => {
+                    let value = take_value("--tool-timeout-secs")?;
+                    config.tool_timeout_secs = value
+                        .parse::<u64>()
+                        .map_err(|_| ConfigError::InvalidToolTimeout(value.clone()))?;
+                }
                 other if other.starts_with('-') => {
                     return Err(ConfigError::UnknownArgument(other.to_owned()));
                 }
@@ -137,6 +167,10 @@ mod tests {
         assert_eq!(config.port, DEFAULT_PORT);
         assert_eq!(config.studio_command, None);
         assert!(config.studio_args.is_empty());
+        assert!(!config.no_tui);
+        assert!(!config.no_tunnel);
+        assert_eq!(config.cloudflared_command, None);
+        assert_eq!(config.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
     }
 
     #[test]
@@ -150,11 +184,20 @@ mod tests {
             "--studio-arg",
             "a",
             "--studio-arg=b",
+            "--cloudflared-command",
+            "cf",
+            "--no-tunnel",
+            "--no-tui",
+            "--tool-timeout-secs=1",
         ]);
         assert_eq!(config.port, 0);
         assert_eq!(config.bind, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)));
         assert_eq!(config.studio_command.as_deref(), Some("fake"));
         assert_eq!(config.studio_args, ["a", "b"]);
+        assert_eq!(config.cloudflared_command.as_deref(), Some("cf"));
+        assert!(config.no_tunnel);
+        assert!(config.no_tui);
+        assert_eq!(config.tool_timeout_secs, 1);
     }
 
     #[test]
@@ -174,5 +217,13 @@ mod tests {
             Config::parse(&["--port".to_owned()]),
             Err(ConfigError::MissingValue("--port"))
         );
+    }
+
+    #[test]
+    fn rejects_bad_tool_timeout() {
+        assert!(matches!(
+            Config::parse(&["--tool-timeout-secs".to_owned(), "nope".to_owned()]),
+            Err(ConfigError::InvalidToolTimeout(_))
+        ));
     }
 }

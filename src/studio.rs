@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 pub const ENABLE_HINT: &str = "In Roblox Studio, open Assistant, choose the ... menu, \
 choose Manage MCP Servers, and turn on Enable Studio as MCP server. \
-Then start StudioLeash again.";
+Then press Retry in StudioLeash.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StudioCommand {
@@ -70,6 +70,12 @@ pub async fn spawn(command: StudioCommand) -> Result<UpstreamClient, StudioError
     let transport = TokioChildProcess::new(Command::new(&command.program).configure(|cmd| {
         cmd.args(&command.args);
         cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Hidden child: no console window for the Studio MCP process.
+            cmd.creation_flags(0x0800_0000);
+        }
     }))
     .map_err(|err| StudioError::Spawn {
         program: program_for_errors.clone(),
@@ -89,6 +95,14 @@ pub async fn spawn(command: StudioCommand) -> Result<UpstreamClient, StudioError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hint_says_retry_not_restart() {
+        assert!(ENABLE_HINT.contains("Enable Studio as MCP server"));
+        assert!(ENABLE_HINT.contains("Retry"));
+        assert!(!ENABLE_HINT.to_lowercase().contains("restart"));
+        assert!(!ENABLE_HINT.contains("start StudioLeash again"));
+    }
 
     #[test]
     fn default_command_matches_platform() {

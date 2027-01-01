@@ -1,10 +1,29 @@
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyCode, KeyModifiers};
+use studioleash::app::{on_key, on_mouse, render, App, AppAction, Popup};
 use studioleash::auth::BearerToken;
+use studioleash::bridge::{new_studio_handle, StudioHandle};
+use studioleash::clipboard::{Clipboard, SystemClipboard};
 use studioleash::config::{Config, ParsedArgs, USAGE};
+use studioleash::job::JobGuard;
 use studioleash::server;
-use studioleash::studio::{default_studio_command, spawn, StudioCommand};
+use studioleash::single_instance::SingleInstanceGuard;
+use studioleash::studio::{default_studio_command, StudioCommand};
+use studioleash::studio_supervisor::{
+    new_status_handle, run_studio_supervisor, StudioPhase, StudioStatusHandle,
+};
+use studioleash::tunnel::{
+    app_data_dir, install_cloudflared, new_tunnel_handle, resolve_cloudflared,
+    run_tunnel_supervisor, save_path, verify_cloudflared, ResolvedCloudflared, TunnelHandle,
+    TunnelPhase,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -27,8 +46,6 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
-    init_tracing();
 
     if let Err(err) = run(config).await {
         eprintln!("error: {err:#}");
@@ -58,37 +75,521 @@ fn init_tracing() {
         .try_init();
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
-    let token = Arc::new(BearerToken::generate()?);
-
-    let command = match &config.studio_command {
-        Some(program) => StudioCommand {
+fn studio_command_for(config: &Config) -> anyhow::Result<StudioCommand> {
+    match &config.studio_command {
+        Some(program) => Ok(StudioCommand {
             program: program.clone(),
             args: config.studio_args.clone(),
-        },
+        }),
         None => default_studio_command().ok_or_else(|| {
             anyhow::anyhow!(
                 "no default Studio MCP command on this platform; \
                  pass --studio-command <path>"
             )
-        })?,
-    };
-    tracing::info!(program = %command.program, "starting Studio MCP");
-    let upstream = Arc::new(spawn(command).await?);
-    if let Some(info) = upstream.peer_info() {
-        tracing::info!(
-            server = %info.server_info.as_ref().map_or("unknown", |s| s.name.as_ref()),
-            protocol = %info.protocol_version.as_str(),
-            "connected to Studio MCP"
-        );
+        }),
     }
+}
 
+fn spawn_studio(
+    command: StudioCommand,
+    handle: StudioHandle,
+    status: StudioStatusHandle,
+    log: mpsc::Sender<String>,
+    shutdown: watch::Receiver<bool>,
+) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (retry_tx, retry_rx) = mpsc::channel::<()>(1);
+    let task = tokio::spawn(run_studio_supervisor(
+        command, handle, status, log, retry_rx, shutdown,
+    ));
+    (retry_tx, task)
+}
+
+fn spawn_tunnel(
+    resolved: &ResolvedCloudflared,
+    local_url: &str,
+    handle: TunnelHandle,
+    clipboard: Arc<dyn Clipboard>,
+    log: mpsc::Sender<String>,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(run_tunnel_supervisor(
+        resolved.path.clone(),
+        resolved.version.clone(),
+        local_url.to_owned(),
+        handle,
+        clipboard,
+        log,
+        shutdown,
+    ))
+}
+
+async fn finish_task(task: JoinHandle<()>) {
+    let mut task = task;
+    if tokio::time::timeout(Duration::from_secs(5), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+async fn run(config: Config) -> anyhow::Result<()> {
+    // Held for the whole run. Dropping either guard below ends the
+    // one-instance lock and, on Windows, the job that kills children.
+    let _instance = SingleInstanceGuard::acquire().map_err(|err| anyhow::anyhow!("{err}"))?;
+    // Held until run returns. On Windows, dropping it closes the job
+    // and kills every child still assigned to it.
+    let (job_warning, _job_guard) = match JobGuard::create() {
+        Ok(guard) => (None, Some(guard)),
+        Err(message) => (Some(message), None),
+    };
+
+    let token = Arc::new(BearerToken::generate()?);
+    let command = studio_command_for(&config)?;
     let (listener, addr) = server::bind(&config).await?;
+    let local_url = format!("http://{addr}");
+
+    let data_dir = app_data_dir();
+    let tunnel_resolution: Option<Result<ResolvedCloudflared, String>> = if config.no_tunnel {
+        None
+    } else {
+        Some(resolve_cloudflared(
+            config.cloudflared_command.as_deref().map(Path::new),
+            &data_dir,
+        ))
+    };
+
+    let use_tui =
+        !config.no_tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+
+    if use_tui {
+        run_tui(
+            &config,
+            listener,
+            &local_url,
+            token,
+            command,
+            tunnel_resolution,
+            &data_dir,
+            job_warning,
+        )
+        .await
+    } else {
+        run_console(
+            &config,
+            listener,
+            &addr.to_string(),
+            token,
+            command,
+            tunnel_resolution,
+            job_warning,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_console(
+    config: &Config,
+    listener: tokio::net::TcpListener,
+    addr: &str,
+    token: Arc<BearerToken>,
+    command: StudioCommand,
+    tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
+    job_warning: Option<String>,
+) -> anyhow::Result<()> {
+    init_tracing();
+    if let Some(message) = &job_warning {
+        eprintln!("warning: {message}");
+    }
+    let studio_handle = new_studio_handle();
+    let studio_status = new_status_handle();
+    let tunnel_handle = new_tunnel_handle();
+    let (log_tx, mut log_rx) = mpsc::channel::<String>(256);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // The retry sender is held for the whole run. Dropping it would
+    // end the supervisor after its first failed connection.
+    let (_retry_tx, studio_task) = spawn_studio(
+        command,
+        studio_handle.clone(),
+        studio_status,
+        log_tx.clone(),
+        shutdown_rx.clone(),
+    );
+    let mut tunnel_task = None;
+    match &tunnel_resolution {
+        Some(Ok(resolved)) => {
+            tunnel_task = Some(spawn_tunnel(
+                resolved,
+                &format!("http://{addr}"),
+                tunnel_handle,
+                Arc::new(SystemClipboard),
+                log_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+        Some(Err(detail)) => {
+            eprintln!("warning: tunnel off. {detail}");
+        }
+        None => {}
+    }
+    let log_task = tokio::spawn(async move {
+        while let Some(line) = log_rx.recv().await {
+            println!("{line}");
+        }
+    });
+
     println!("StudioLeash {}", studioleash::VERSION);
     println!("Listening on http://{addr}/mcp");
     println!("Bearer token: {}", token.as_str());
 
-    let result = server::serve(listener, upstream.clone(), token).await;
-    upstream.cancellation_token().cancel();
+    let result = server::serve(
+        listener,
+        studio_handle.clone(),
+        token,
+        Duration::from_secs(config.tool_timeout_secs),
+        shutdown_rx.clone(),
+    )
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    finish_task(studio_task).await;
+    if let Some(task) = tunnel_task {
+        finish_task(task).await;
+    }
+    finish_task(log_task).await;
     result
+}
+
+fn spawn_event_thread() -> std::sync::mpsc::Receiver<crossterm::event::Event> {
+    use crossterm::event::Event;
+    let (tx, rx) = std::sync::mpsc::channel::<crossterm::event::Event>();
+    std::thread::spawn(move || loop {
+        match crossterm::event::poll(Duration::from_millis(100)) {
+            Ok(true) => match crossterm::event::read() {
+                Ok(event) => {
+                    let keep = match &event {
+                        Event::Key(key) => key.is_press(),
+                        Event::Mouse(_) | Event::Resize(..) => true,
+                        _ => false,
+                    };
+                    if keep && tx.send(event).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    });
+    rx
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tui(
+    config: &Config,
+    listener: tokio::net::TcpListener,
+    local_url: &str,
+    token: Arc<BearerToken>,
+    command: StudioCommand,
+    tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
+    data_dir: &Path,
+    job_warning: Option<String>,
+) -> anyhow::Result<()> {
+    // Tracing stays off in TUI mode: its stderr writer would corrupt
+    // the alternate screen. Status and log lines go through the log
+    // channel instead.
+    let studio_handle = new_studio_handle();
+    let studio_status = new_status_handle();
+    let tunnel_handle = new_tunnel_handle();
+    let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
+    let (log_tx, mut log_rx) = mpsc::channel::<String>(256);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let (retry_tx, studio_task) = spawn_studio(
+        command,
+        studio_handle.clone(),
+        studio_status.clone(),
+        log_tx.clone(),
+        shutdown_rx.clone(),
+    );
+
+    let mut server_task = tokio::spawn(server::serve(
+        listener,
+        studio_handle.clone(),
+        token.clone(),
+        Duration::from_secs(config.tool_timeout_secs),
+        shutdown_rx.clone(),
+    ));
+
+    let mut app = App::new(studioleash::VERSION.to_owned());
+    if let Some(message) = &job_warning {
+        app.push_log(format!("Warning: {message}"));
+    }
+    app.push_log("StudioLeash started. Server listening on loopback.".to_owned());
+
+    let mut tunnel_task: Option<JoinHandle<()>> = None;
+    match &tunnel_resolution {
+        Some(Ok(resolved)) => {
+            app.cloudflared_path = resolved.path.to_string_lossy().into_owned();
+            app.cloudflared_version = resolved.version.clone();
+            tunnel_task = Some(spawn_tunnel(
+                resolved,
+                local_url,
+                tunnel_handle.clone(),
+                clipboard.clone(),
+                log_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+        Some(Err(detail)) => {
+            let detail = detail.clone();
+            {
+                let mut status = tunnel_handle.write().await;
+                status.phase = TunnelPhase::Missing;
+                status.detail = detail.clone();
+            }
+            app.popup = Some(Popup::CloudflaredMissing { detail });
+        }
+        None => {
+            app.cloudflared_path = "not used (--no-tunnel)".to_owned();
+            app.cloudflared_version = "-".to_owned();
+        }
+    }
+
+    crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
+    let mut terminal = ratatui::init();
+    let event_rx = spawn_event_thread();
+    let mut install_task: Option<JoinHandle<Result<(PathBuf, String), String>>> = None;
+    let mut last_tunnel_url: Option<String> = None;
+
+    'main_loop: loop {
+        if app.should_quit || server_task.is_finished() {
+            break;
+        }
+
+        while let Ok(line) = log_rx.try_recv() {
+            app.push_log(line);
+        }
+        app.set_studio(studio_status.read().await.clone());
+        let tunnel_now = tunnel_handle.read().await.clone();
+        if let Some(url) = &tunnel_now.url {
+            if last_tunnel_url.as_deref() != Some(url.as_str()) {
+                if last_tunnel_url.is_some() && app.popup.is_none() {
+                    app.popup = Some(Popup::TunnelAlert {
+                        message: "Tunnel URL changed. The new URL was copied to the clipboard. \
+                                  Paste it into your agent and keep your session."
+                            .to_owned(),
+                    });
+                    app.dirty = true;
+                }
+                last_tunnel_url = Some(url.clone());
+            }
+        }
+        if let Some(path) = &tunnel_now.path {
+            app.cloudflared_path = path.to_string_lossy().into_owned();
+        }
+        if let Some(version) = &tunnel_now.version {
+            app.cloudflared_version = version.clone();
+        }
+        app.set_tunnel(tunnel_now);
+
+        if let Some(task) = &install_task {
+            if task.is_finished() {
+                let task = install_task.take().expect("install task present");
+                match task.await {
+                    Ok(Ok((path, version))) => {
+                        app.popup = None;
+                        app.cloudflared_path = path.to_string_lossy().into_owned();
+                        app.cloudflared_version = version.clone();
+                        app.push_log("cloudflared installed. Tunnel starting.".to_owned());
+                        if tunnel_task.is_none() {
+                            let resolved = ResolvedCloudflared { path, version };
+                            tunnel_task = Some(spawn_tunnel(
+                                &resolved,
+                                local_url,
+                                tunnel_handle.clone(),
+                                clipboard.clone(),
+                                log_tx.clone(),
+                                shutdown_rx.clone(),
+                            ));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.popup = Some(Popup::CloudflaredMissing { detail: err });
+                    }
+                    Err(err) => {
+                        app.popup = Some(Popup::CloudflaredMissing {
+                            detail: format!("install task failed: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        while let Ok(event) = event_rx.try_recv() {
+            let action = match event {
+                crossterm::event::Event::Key(key) => {
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c' | 'C'))
+                    {
+                        Some(AppAction::Quit)
+                    } else {
+                        on_key(&mut app, key.code)
+                    }
+                }
+                crossterm::event::Event::Mouse(mouse) => on_mouse(&mut app, mouse),
+                crossterm::event::Event::Resize(..) => {
+                    app.dirty = true;
+                    None
+                }
+                _ => None,
+            };
+            let Some(action) = action else {
+                continue;
+            };
+            match action {
+                AppAction::Quit => {
+                    app.should_quit = true;
+                }
+                AppAction::RetryStudio => {
+                    if app.studio.phase == StudioPhase::Up {
+                        app.push_log("Studio is already up.".to_owned());
+                    } else if retry_tx.try_send(()).is_ok() {
+                        app.push_log("Retry requested.".to_owned());
+                    } else {
+                        app.push_log("Retry is already queued.".to_owned());
+                    }
+                }
+                AppAction::Kick => {
+                    app.push_log(
+                        "Kick: no agent is admitted yet. Admission arrives in phase 3.".to_owned(),
+                    );
+                }
+                AppAction::CopyInvite => {
+                    let url = tunnel_handle.read().await.url.clone();
+                    match url {
+                        Some(url) => {
+                            let invite = format!(
+                                "StudioLeash invite\nURL: {url}/mcp\nBearer token: {}\n",
+                                token.as_str()
+                            );
+                            match clipboard.copy(&invite) {
+                                Ok(()) => app.push_log("Invite copied to clipboard.".to_owned()),
+                                Err(err) => app.push_log(format!("Copy Invite failed: {err}")),
+                            }
+                        }
+                        None => app.push_log(
+                            "Copy Invite: tunnel is not up yet, so there is no invite.".to_owned(),
+                        ),
+                    }
+                }
+                AppAction::InstallCloudflared => {
+                    if install_task.is_none() {
+                        app.push_log(
+                            "Installing cloudflared from the official GitHub release.".to_owned(),
+                        );
+                        let dir = data_dir.to_path_buf();
+                        install_task = Some(tokio::spawn(async move {
+                            match tokio::task::spawn_blocking(
+                                move || -> Result<(PathBuf, String), String> {
+                                    let path = install_cloudflared(&dir)?;
+                                    let version = verify_cloudflared(&path)?;
+                                    Ok((path, version))
+                                },
+                            )
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(err) => Err(format!("install task failed: {err}")),
+                            }
+                        }));
+                    }
+                }
+                AppAction::LocateSubmit(input) => {
+                    let trimmed = input.trim().trim_matches('"').to_owned();
+                    let path = PathBuf::from(&trimmed);
+                    let verify_result =
+                        tokio::task::spawn_blocking(move || verify_cloudflared(&path)).await;
+                    match verify_result {
+                        Ok(Ok(version)) => {
+                            let path = PathBuf::from(&trimmed);
+                            save_path(data_dir, &path);
+                            app.popup = None;
+                            app.cloudflared_path = path.to_string_lossy().into_owned();
+                            app.cloudflared_version = version.clone();
+                            app.push_log("cloudflared located. Tunnel starting.".to_owned());
+                            if tunnel_task.is_none() {
+                                let resolved = ResolvedCloudflared { path, version };
+                                tunnel_task = Some(spawn_tunnel(
+                                    &resolved,
+                                    local_url,
+                                    tunnel_handle.clone(),
+                                    clipboard.clone(),
+                                    log_tx.clone(),
+                                    shutdown_rx.clone(),
+                                ));
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            app.popup = Some(Popup::LocateCloudflared {
+                                input,
+                                error: format!("Could not verify that file: {err}"),
+                            });
+                            app.dirty = true;
+                        }
+                        Err(err) => {
+                            app.popup = Some(Popup::LocateCloudflared {
+                                input,
+                                error: format!("verify task failed: {err}"),
+                            });
+                            app.dirty = true;
+                        }
+                    }
+                }
+                AppAction::LocateCloudflared | AppAction::DismissPopup => {}
+            }
+            if app.should_quit {
+                break;
+            }
+        }
+
+        if app.dirty {
+            terminal.draw(|frame| render(&mut app, frame))?;
+            app.dirty = false;
+        }
+        if app.should_quit {
+            break 'main_loop;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+
+    let _ = shutdown_tx.send(true);
+    finish_task(studio_task).await;
+    if let Some(task) = tunnel_task {
+        finish_task(task).await;
+    }
+    if let Some(mut task) = install_task {
+        if tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(5), &mut server_task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(anyhow::anyhow!("server task failed: {err}")),
+        Err(_) => {
+            server_task.abort();
+            Ok(())
+        }
+    }
 }
