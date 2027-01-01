@@ -422,3 +422,11 @@ Append only. Each entry: date or phase, decision, why. Include failures.
     payload is `{"name": "my-agent"}` by design. The assertion
     now checks the name on the register line and `jsonrpc` only
     on the three MCP lines. No product code changed for this fix.
+
+- CI verified on Windows: run 53143605922 passed every step
+  (fmt, clippy, 48 unit tests, 12 integration tests, release
+  build, artifact upload) on commit f8136d2. That includes the
+  invite curl examples executed exactly as written against the
+  fake server on Windows, the typed console accept and deny
+  commands, the kick test over a real spawned process, and the
+  tunnel probe fingerprint test against the new session auth.
