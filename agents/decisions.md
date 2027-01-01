@@ -629,3 +629,13 @@ The owner reviewed phase 4 and asked for five fixes. All five are in.
 - The first `arguments_detail_lines` rewrite kept a leftover helper and
   an unused binding; the shape was rewritten properly rather than
   patched, and clippy caught the needless borrow in the new tests.
+
+### CI verified on Windows after the review fixes
+
+- Run 53194853740 on commit c307a1e passed every step on
+  windows-latest: fmt, clippy with `-D warnings`, 113 unit tests, 19
+  integration tests, the release build, and the artifact upload. That
+  includes the new render path tests for highlighted Luau lines, row
+  scrolling, the Allow gate, the permission list scrolling, the stored
+  result cap, and the integration test where a client disconnects while
+  an approval waits.

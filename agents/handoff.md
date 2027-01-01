@@ -127,6 +127,12 @@ To see the corrupt-file rule: write `{"rules": {"echo": "allow"}}`
 followed by junk into `permissions.json`, start the app, and check
 that every call asks.
 
+## Review follow up
+
+The owner reviewed phase 4 and asked for five fixes; all five are in and
+CI is green on commit c307a1e (run 53194853740). See the last two
+entries of `agents/decisions.md`.
+
 ## Try it against real Studio and tunnel (not done yet)
 
 Everything from the phase 3 list still applies. Plus, for this phase:
