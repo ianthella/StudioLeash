@@ -964,3 +964,9 @@ followed from them. RT-18 stays intended and untouched.
 - Local results (Linux sandbox, rustup stable 1.101.0): fmt
   clean, clippy `-D warnings` clean, 180 unit and 20 integration
   tests pass. Windows verification is CI only, as before.
+- CI for the phase 7 fix commit `568adc0`: run 53293919638
+  passed on windows-latest (fmt, clippy, tests, release build).
+  That is the first compile of the Windows-only paths touched
+  this phase (process group calls are Unix-only; the Windows
+  tunnel kill path is the existing job object plus explicit
+  kill). Nothing Windows-only has run by hand on a desktop.
