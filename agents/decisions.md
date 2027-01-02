@@ -1078,3 +1078,6 @@ starts only on the owner's say-so.
   the crate MSRV 1.88): fmt clean, clippy `-D warnings`
   clean, 187 unit and 20 integration tests pass. Windows
   verification is CI only, as before.
+- CI for the owner-review commit `03dc90c`: run 53302039593
+  passed on windows-latest (fmt, clippy, tests, release
+  build). Nothing Windows-only has run by hand on a desktop.
