@@ -218,7 +218,7 @@ fn spawn_console_watcher(
                     AgentSeat::Pending(name) => {
                         let _ = log
                             .send(format!(
-                                "Agent \"{}\" wants to join. Type accept or deny.",
+                                "Agent \"{}\" wants to join.",
                                 sanitize_for_terminal(name)
                             ))
                             .await;
@@ -332,15 +332,11 @@ fn spawn_console_commands(
                     let _ = log.send(line).await;
                     let tunnel = tunnel_handle.read().await.clone();
                     match invite_for_copy(&admission, &tunnel, &local_url) {
-                        Ok(invite) => match clipboard.copy(&invite) {
-                            Ok(()) => {
-                                let _ =
-                                    log.send("New invite copied to clipboard.".to_owned()).await;
-                            }
-                            Err(err) => {
+                        Ok(invite) => {
+                            if let Err(err) = clipboard.copy(&invite) {
                                 let _ = log.send(format!("New invite copy failed: {err}")).await;
                             }
-                        },
+                        }
                         Err(reason) => {
                             let _ = log.send(format!("New invite not copied: {reason}.")).await;
                         }
@@ -353,9 +349,7 @@ fn spawn_console_commands(
                     // Reconnect Studio from scratch. This also releases
                     // the one-call gate of a call Studio is still
                     // running after a timeout (RT-04).
-                    if retry_tx.try_send(()).is_ok() {
-                        let _ = log.send("Reconnecting Studio.".to_owned()).await;
-                    } else {
+                    if retry_tx.try_send(()).is_err() {
                         let _ = log.send("A reconnect is already queued.".to_owned()).await;
                     }
                 }
@@ -547,7 +541,7 @@ fn spawn_console_approval_echo(
                     };
                     let _ = log
                         .send(format!(
-                            "Tool \"{}\" asks for permission. Denies itself in {}. Arguments: {}. Type allow or denycall.",
+                            "Tool \"{}\" asks for permission. Denies itself in {}. Arguments: {}.",
                             studioleash::markup::escape_display_name(&request.tool),
                             approval::countdown_text(*remaining),
                             sanitize_for_terminal(&arguments)
@@ -675,8 +669,6 @@ async fn run_console(
         );
     }
     println!("Console commands: accept, deny, kick, allow, denycall, reconnect");
-    println!("Registration waits for accept or deny here. There is no automatic acceptance.");
-    println!("A tool call with an Ask rule waits for allow or denycall here.");
 
     let result = server::serve(
         listener,
@@ -735,11 +727,12 @@ fn spawn_event_thread() -> std::sync::mpsc::Receiver<crossterm::event::Event> {
 
 /// A release check running on a worker thread, and whether it was a
 /// manual check (Check For Updates).
-type UpdateCheckTask = JoinHandle<Result<Option<Release>, String>>;
+type UpdateCheckTask = JoinHandle<Result<updater::UpdateCheck, String>>;
 type UpdateInstallTask = JoinHandle<Result<String, String>>;
 
-/// Start a release check on a worker thread. `manual` is true for the
-/// Check For Updates button, so a result of "up to date" is logged.
+/// Start a release check on a worker thread. `manual` is true for
+/// the Check For Updates button; the outcome shows on the Settings
+/// tab either way, not in the log.
 fn begin_check(app: &mut App, slot: &mut Option<(UpdateCheckTask, bool)>, manual: bool) {
     *slot = Some((
         tokio::task::spawn_blocking(|| updater::check_latest(studioleash::VERSION)),
@@ -852,7 +845,6 @@ async fn run_tui(
     if let Some(message) = &job_warning {
         app.push_log(format!("Warning: {message}"));
     }
-    app.push_log("StudioLeash started. Server listening on loopback.".to_owned());
     if let Ok(store) = rules.lock() {
         app.set_rules(&store);
         if let Some(error) = store.error() {
@@ -946,14 +938,13 @@ async fn run_tui(
             .as_ref()
             .is_some_and(|(task, _)| task.is_finished())
         {
-            let (task, manual) = update_check_task.take().expect("check task present");
+            let (task, _manual) = update_check_task.take().expect("check task present");
             let outcome = task
                 .await
                 .unwrap_or_else(|err| Err(format!("update check stopped: {err}")));
             match outcome {
-                Ok(Some(release)) => {
+                Ok(updater::UpdateCheck::Available(release)) => {
                     let version = release.version.to_string();
-                    app.push_log(format!("StudioLeash {version} is available."));
                     app.update_status = UpdateStatus::Available(version.clone());
                     if app.popup.is_none() {
                         app.popup = Some(Popup::UpdateAvailable { version });
@@ -962,11 +953,11 @@ async fn run_tui(
                     }
                     available_release = Some(release);
                 }
-                Ok(None) => {
+                Ok(updater::UpdateCheck::UpToDate) => {
                     app.update_status = UpdateStatus::UpToDate;
-                    if manual {
-                        app.push_log("StudioLeash is up to date.".to_owned());
-                    }
+                }
+                Ok(updater::UpdateCheck::NoReleases) => {
+                    app.update_status = UpdateStatus::NoReleases;
                 }
                 Err(reason) => {
                     app.push_log(format!("Update check failed: {reason}"));
@@ -990,9 +981,6 @@ async fn run_tui(
                         .and_then(|exe| updater::launch_new(&exe, std::process::id()));
                     match launched {
                         Ok(()) => {
-                            app.push_log(format!(
-                                "StudioLeash {version} is installed. It opens after this window closes."
-                            ));
                             app.should_quit = true;
                         }
                         Err(reason) => {
@@ -1031,9 +1019,7 @@ async fn run_tui(
             if last_tunnel_url.as_deref() != Some(url.as_str()) {
                 if last_tunnel_url.is_some() && app.popup.is_none() {
                     app.popup = Some(Popup::TunnelAlert {
-                        message: "Tunnel URL changed. The new URL was copied to the clipboard. \
-                                  Paste it into your agent and keep your session."
-                            .to_owned(),
+                        message: "Tunnel URL changed. New URL copied to clipboard.".to_owned(),
                     });
                     app.dirty = true;
                 }
@@ -1056,7 +1042,6 @@ async fn run_tui(
                         app.popup = None;
                         app.cloudflared_path = path.to_string_lossy().into_owned();
                         app.cloudflared_version = version.clone();
-                        app.push_log("cloudflared installed. Tunnel starting.".to_owned());
                         if tunnel_task.is_none() {
                             let resolved = ResolvedCloudflared { path, version };
                             tunnel_task = Some(spawn_tunnel(
@@ -1116,9 +1101,7 @@ async fn run_tui(
                     // the gate frees. The supervisor respawns Studio
                     // at once; if the MCP server is still off it
                     // lands in the down state as before.
-                    if retry_tx.try_send(()).is_ok() {
-                        app.push_log("Reconnecting Studio.".to_owned());
-                    } else {
+                    if retry_tx.try_send(()).is_err() {
                         app.push_log("A reconnect is already queued.".to_owned());
                     }
                 }
@@ -1150,10 +1133,11 @@ async fn run_tui(
                     }
                     let tunnel_now = tunnel_handle.read().await.clone();
                     match invite_for_copy(&admission, &tunnel_now, local_url) {
-                        Ok(invite) => match clipboard.copy(&invite) {
-                            Ok(()) => app.push_log("New invite copied to clipboard.".to_owned()),
-                            Err(err) => app.push_log(format!("New invite copy failed: {err}")),
-                        },
+                        Ok(invite) => {
+                            if let Err(err) = clipboard.copy(&invite) {
+                                app.push_log(format!("New invite copy failed: {err}"));
+                            }
+                        }
                         Err(reason) => {
                             app.push_log(format!("New invite not copied: {reason}."));
                         }
@@ -1186,10 +1170,11 @@ async fn run_tui(
                         _ => None,
                     };
                     match text {
-                        Some(text) => match clipboard.copy(&text) {
-                            Ok(()) => app.push_log("Details copied to clipboard.".to_owned()),
-                            Err(err) => app.push_log(format!("Copy failed: {err}")),
-                        },
+                        Some(text) => {
+                            if let Err(err) = clipboard.copy(&text) {
+                                app.push_log(format!("Copy failed: {err}"));
+                            }
+                        }
                         None => app.push_log("Nothing to copy.".to_owned()),
                     }
                 }
@@ -1199,20 +1184,8 @@ async fn run_tui(
                         Ok(mut store) => store.cycle_rule(&tool),
                         Err(_) => Err("the rules lock is unavailable".to_owned()),
                     };
-                    match result {
-                        Ok(rule) => {
-                            app.push_log(format!(
-                                "Rule for \"{}\" is now {}.",
-                                studioleash::markup::escape_display_name(&tool),
-                                rule.label()
-                            ));
-                        }
-                        Err(error) => {
-                            app.push_log(format!(
-                                "Rule not saved. {}",
-                                sanitize_for_terminal(&error)
-                            ));
-                        }
+                    if let Err(error) = result {
+                        app.push_log(format!("Rule not saved. {}", sanitize_for_terminal(&error)));
                     }
                     if let Ok(store) = rules.lock() {
                         app.set_rules(&store);
@@ -1223,12 +1196,11 @@ async fn run_tui(
                         Ok(mut store) => store.set_all(rule),
                         Err(_) => Err("the rules lock is unavailable".to_owned()),
                     };
-                    match result {
-                        Ok(()) => app.push_log(format!("All known tools set to {}.", rule.label())),
-                        Err(error) => app.push_log(format!(
+                    if let Err(error) = result {
+                        app.push_log(format!(
                             "Rules not saved. {}",
                             sanitize_for_terminal(&error)
-                        )),
+                        ));
                     }
                     if let Ok(store) = rules.lock() {
                         app.set_rules(&store);
@@ -1237,10 +1209,11 @@ async fn run_tui(
                 AppAction::CopyInvite => {
                     let tunnel_now = tunnel_handle.read().await.clone();
                     match invite_for_copy(&admission, &tunnel_now, local_url) {
-                        Ok(invite) => match clipboard.copy(&invite) {
-                            Ok(()) => app.push_log("Invite copied to clipboard.".to_owned()),
-                            Err(err) => app.push_log(format!("Copy Invite failed: {err}")),
-                        },
+                        Ok(invite) => {
+                            if let Err(err) = clipboard.copy(&invite) {
+                                app.push_log(format!("Copy Invite failed: {err}"));
+                            }
+                        }
                         Err(reason) => {
                             app.push_log(format!("Copy Invite: {reason}."));
                         }
@@ -1248,9 +1221,6 @@ async fn run_tui(
                 }
                 AppAction::InstallCloudflared => {
                     if install_task.is_none() {
-                        app.push_log(
-                            "Installing cloudflared from the official GitHub release.".to_owned(),
-                        );
                         let dir = data_dir.to_path_buf();
                         install_task = Some(tokio::spawn(async move {
                             match tokio::task::spawn_blocking(
@@ -1280,7 +1250,6 @@ async fn run_tui(
                             app.popup = None;
                             app.cloudflared_path = path.to_string_lossy().into_owned();
                             app.cloudflared_version = version.clone();
-                            app.push_log("cloudflared located. Tunnel starting.".to_owned());
                             if tunnel_task.is_none() {
                                 let resolved = ResolvedCloudflared { path, version };
                                 tunnel_task = Some(spawn_tunnel(
@@ -1335,10 +1304,7 @@ async fn run_tui(
                     if available_release.is_some() {
                         ask_install(&mut app, &available_release, &mut update_install_task);
                     } else {
-                        app.push_log(
-                            "No update is waiting to install. Press Check For Updates first."
-                                .to_owned(),
-                        );
+                        app.push_log("No update waiting.".to_owned());
                     }
                 }
                 AppAction::ConfirmInstall => {
@@ -1380,6 +1346,10 @@ async fn run_tui(
                 break;
             }
         }
+
+        // The key-bar marquee: ticks only while the text does not
+        // fit, and a tick is the only reason it redraws on a timer.
+        app.tick_marquee(std::time::Instant::now());
 
         if app.dirty {
             terminal.draw(|frame| render(&mut app, frame))?;

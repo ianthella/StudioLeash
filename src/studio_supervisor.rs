@@ -29,7 +29,7 @@ impl StudioStatus {
     pub fn starting() -> Self {
         Self {
             phase: StudioPhase::Starting,
-            detail: "Studio starting.".to_owned(),
+            detail: String::new(),
         }
     }
 
@@ -60,28 +60,9 @@ pub async fn run_studio_supervisor(
             let mut current = status.write().await;
             *current = StudioStatus::starting();
         }
-        let _ = log.send("Studio starting.".to_owned()).await;
-        match spawn(command.clone(), log.clone()).await {
+        match spawn(command.clone()).await {
             Ok(client) => {
                 let client = Arc::new(client);
-                if let Some(info) = client.peer_info() {
-                    // Studio supplies these strings; keep them out of
-                    // the console and the saved log raw (RT-06).
-                    let name = info
-                        .server_info
-                        .as_ref()
-                        .map_or("unknown", |s| s.name.as_ref());
-                    let protocol = info.protocol_version.as_str();
-                    let _ = log
-                        .send(format!(
-                            "Studio connected ({}, {}).",
-                            crate::markup::sanitize(name),
-                            crate::markup::sanitize(protocol)
-                        ))
-                        .await;
-                } else {
-                    let _ = log.send("Studio connected.".to_owned()).await;
-                }
                 {
                     let mut guard = handle.write().await;
                     *guard = Some(client.clone());
@@ -89,7 +70,7 @@ pub async fn run_studio_supervisor(
                 {
                     let mut current = status.write().await;
                     current.phase = StudioPhase::Up;
-                    current.detail = "Studio up.".to_owned();
+                    current.detail = String::new();
                 }
                 // Poll for close. rmcp does not expose a cancelled future
                 // on the client token, so is_closed is the signal. A
@@ -137,7 +118,12 @@ pub async fn run_studio_supervisor(
                     let mut current = status.write().await;
                     *current = StudioStatus::down(detail.clone());
                 }
-                let _ = log.send(detail).await;
+                // An intentional reconnect closes the connection on
+                // purpose and respawns at once: not an error, and
+                // not a log line. An unexpected close is an error.
+                if !reconnect_now {
+                    let _ = log.send(detail).await;
+                }
                 if reconnect_now {
                     continue;
                 }

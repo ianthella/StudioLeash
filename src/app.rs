@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use crate::admission::AgentSeat;
 use crate::approval::{countdown_text, input_ignored, PendingApproval};
@@ -75,7 +76,7 @@ impl ApprovalPopup {
     }
 }
 
-const APPROVAL_NOTE: &str = "Allow (A) runs this exact call. Deny (D) refuses it. Keys are ignored for a moment after the popup opens, and Allow opens once every line has been on screen.";
+const APPROVAL_NOTE: &str = "Runs exactly as shown.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
@@ -131,6 +132,7 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     UpToDate,
+    NoReleases,
     Available(String),
     Installing,
     Failed(String),
@@ -142,6 +144,7 @@ impl UpdateStatus {
             Self::Idle => "not checked this run".to_owned(),
             Self::Checking => "checking GitHub".to_owned(),
             Self::UpToDate => "up to date".to_owned(),
+            Self::NoReleases => "no releases yet".to_owned(),
             Self::Available(version) => format!("version {version} is available"),
             Self::Installing => "installing".to_owned(),
             Self::Failed(reason) => format!("failed: {reason}"),
@@ -211,7 +214,9 @@ pub struct App {
     pub permission_visible_rows: usize,
     /// Line about the rules file: missing, corrupt, or unsaved.
     pub permission_note: Option<String>,
-    pub tab_area: Rect,
+    /// Each tab label exactly as drawn, so a click hit-tests the
+    /// labels on screen and nothing else.
+    pub tab_areas: Vec<(Tab, Rect)>,
     pub button_areas: Vec<(Rect, AppAction)>,
     pub log_area: Rect,
     /// Absolute index of the first log line drawn, so a mouse click maps
@@ -224,6 +229,9 @@ pub struct App {
     /// Line about the settings file: corrupt, or a save that failed.
     pub settings_note: Option<String>,
     pub settings_selected: usize,
+    /// First settings line drawn, so a short terminal scrolls the
+    /// tab instead of cutting lines off.
+    pub settings_window_start: usize,
     pub update_status: UpdateStatus,
     /// Log lines waiting to be written to the saved log file. Only
     /// filled while "Save Logs To File" is on.
@@ -232,6 +240,42 @@ pub struct App {
     /// ended (a timeout or a kick), so the Session tab can show it
     /// is still running instead of looking idle (RT-04, RT-05).
     pub running_call: Option<String>,
+    /// Inner width of the key bar as last drawn, for the marquee.
+    pub footer_inner_width: u16,
+    /// Marquee offset into the key bar text. Only advances while
+    /// the text does not fit the bar.
+    pub marquee_offset: usize,
+    marquee_last_step: Instant,
+}
+
+pub const FOOTER_TEXT: &str = "Tab switch  1/2/3 tabs  Up/Down select  PageUp/PageDown page  Enter open  Left/Right or Space cycle rule  S set all  A allow D deny in popups  C copy  Esc back  Q quit";
+const MARQUEE_GAP: &str = "   ";
+const MARQUEE_INTERVAL: Duration = Duration::from_millis(250);
+
+fn marquee_cycle_len() -> usize {
+    FOOTER_TEXT.width() + MARQUEE_GAP.width()
+}
+
+pub fn footer_needs_marquee(inner_width: u16) -> bool {
+    inner_width > 0 && FOOTER_TEXT.width() > inner_width as usize
+}
+
+/// The slice of the repeating key-bar text a marquee shows: a
+/// window of `width` columns starting at `offset`, wrapping through
+/// the gap back to the start.
+fn marquee_window(width: u16, offset: usize) -> String {
+    let width = width as usize;
+    if width == 0 {
+        return String::new();
+    }
+    let cycle: Vec<char> = FOOTER_TEXT.chars().chain(MARQUEE_GAP.chars()).collect();
+    if cycle.is_empty() {
+        return String::new();
+    }
+    let start = offset % cycle.len();
+    (0..width)
+        .map(|i| cycle[(start + i) % cycle.len()])
+        .collect()
 }
 
 impl App {
@@ -256,7 +300,7 @@ impl App {
             permission_window_start: 0,
             permission_visible_rows: 0,
             permission_note: None,
-            tab_area: Rect::default(),
+            tab_areas: Vec::new(),
             button_areas: Vec::new(),
             log_area: Rect::default(),
             log_window_start: 0,
@@ -265,10 +309,36 @@ impl App {
             settings: Settings::default(),
             settings_note: None,
             settings_selected: 0,
+            settings_window_start: 0,
             update_status: UpdateStatus::Idle,
             saved_queue: Vec::new(),
             running_call: None,
+            footer_inner_width: 0,
+            marquee_offset: 0,
+            marquee_last_step: Instant::now(),
         }
+    }
+
+    /// Advance the key-bar marquee by one column when the bar does
+    /// not fit and the interval since the last step has passed.
+    /// Returns true when it advanced, so the caller redraws. When
+    /// the text fits it never advances and the bar stays still.
+    pub fn tick_marquee(&mut self, now: Instant) -> bool {
+        if !footer_needs_marquee(self.footer_inner_width) {
+            return false;
+        }
+        if now
+            .checked_duration_since(self.marquee_last_step)
+            .unwrap_or_default()
+            < MARQUEE_INTERVAL
+        {
+            return false;
+        }
+        self.marquee_last_step = now;
+        let cycle = marquee_cycle_len().max(1);
+        self.marquee_offset = (self.marquee_offset + 1) % cycle;
+        self.dirty = true;
+        true
     }
 
     /// Copy the saved settings into the app. Turning log saving off
@@ -293,7 +363,10 @@ impl App {
         matches!(self.agent, AgentSeat::Admitted(_))
     }
 
-    /// Add a plain log line. Terminal-safe before it is stored.
+    /// Add a plain log line: an admission event or an error only.
+    /// Tool calls go through `push_call`. Routine tunnel or Studio
+    /// output is never sent here, so the screen log and the saved
+    /// log hold the same three kinds of line.
     pub fn push_log(&mut self, line: String) {
         if self.settings.save_logs_to_file {
             self.saved_queue.push(line.clone());
@@ -322,9 +395,7 @@ impl App {
             .collect();
         let note = match (store.file_state(), store.error()) {
             (_, Some(error)) => Some(error.to_owned()),
-            (crate::permissions::FileState::Missing, None) => Some(
-                "No rules file yet. New tools start at Ask. Save a rule to keep it.".to_owned(),
-            ),
+            (crate::permissions::FileState::Missing, None) => Some("No rules file yet.".to_owned()),
             _ => None,
         };
         if rows != self.permission_rows || note != self.permission_note {
@@ -533,28 +604,32 @@ pub fn rule_word(rule: Rule) -> (&'static str, Color) {
     }
 }
 
-/// The Agent status line: always a word plus a colour, and the name
-/// sanitized even though admission already rejects unsafe characters.
-pub fn agent_line(seat: &AgentSeat) -> Line<'static> {
+/// The Agent part of the one-row status: always a word plus a
+/// colour, and the name sanitized even though admission already
+/// rejects unsafe characters.
+pub fn agent_spans(seat: &AgentSeat) -> Vec<Span<'static>> {
     match seat {
-        AgentSeat::Waiting => Line::from(vec![
+        AgentSeat::Waiting => vec![
             Span::raw("Agent: "),
             Span::styled("Waiting", Style::default().fg(Color::Yellow)),
-        ]),
-        AgentSeat::Pending(name) => Line::from(vec![
+        ],
+        AgentSeat::Pending(name) => vec![
             Span::raw("Agent: "),
             Span::styled("Waiting", Style::default().fg(Color::Yellow)),
-            Span::raw(format!(
-                " - {} (accept or deny)",
-                sanitize_for_terminal(name)
-            )),
-        ]),
-        AgentSeat::Admitted(name) => Line::from(vec![
+            Span::raw(format!(" - {}", sanitize_for_terminal(name))),
+        ],
+        AgentSeat::Admitted(name) => vec![
             Span::raw("Agent: "),
             Span::styled("Admitted", Style::default().fg(Color::Green)),
             Span::raw(format!(" - {}", sanitize_for_terminal(name))),
-        ]),
+        ],
     }
+}
+
+/// The Agent status line on its own. The Session tab draws these
+/// spans in its one status row instead.
+pub fn agent_line(seat: &AgentSeat) -> Line<'static> {
+    Line::from(agent_spans(seat))
 }
 
 pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppAction> {
@@ -892,16 +967,14 @@ pub fn on_mouse(app: &mut App, event: crossterm::event::MouseEvent) -> Option<Ap
     }
     match event.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if rect_contains(app.tab_area, column, row) {
-                let width = app.tab_area.width.max(1) as usize;
-                let index = ((column - app.tab_area.x) as usize) * 3 / width;
-                let tab = match index {
-                    0 => Tab::Session,
-                    1 => Tab::Permissions,
-                    _ => Tab::Settings,
-                };
-                app.switch_tab(tab);
-                return None;
+            // Hit-test the tab labels exactly as drawn. The rest of
+            // the tab bar (borders, gaps, empty space) is not a tab.
+            for (tab, area) in &app.tab_areas {
+                if rect_contains(*area, column, row) {
+                    let tab = *tab;
+                    app.switch_tab(tab);
+                    return None;
+                }
             }
             if app.tab == Tab::Permissions {
                 if rect_contains(app.permission_all_area, column, row) {
@@ -968,6 +1041,44 @@ fn rect_contains(area: Rect, column: u16, row: u16) -> bool {
     column >= area.x && column < area.x + area.width && row >= area.y && row < area.y + area.height
 }
 
+/// Draw the tab labels left to right and record each label's exact
+/// rect, so `on_mouse` hit-tests what is on screen. Labels past the
+/// inner edge are not drawn and get no rect.
+fn render_tabs(app: &mut App, frame: &mut Frame, area: Rect) {
+    frame.render_widget(
+        Block::default().borders(Borders::ALL).title("StudioLeash"),
+        area,
+    );
+    app.tab_areas.clear();
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    let inner_right = area.x + area.width - 1;
+    let mut x = area.x + 1;
+    for tab in [Tab::Session, Tab::Permissions, Tab::Settings] {
+        let label = tab.title();
+        let label_width = label.width();
+        if label_width == 0 || x + (label_width as u16) > inner_right {
+            break;
+        }
+        let rect = Rect {
+            x,
+            y: area.y + 1,
+            width: label_width as u16,
+            height: 1,
+        };
+        let style = if app.tab == tab {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        app.tab_areas.push((tab, rect));
+        // Two blank columns between labels. They belong to no tab.
+        x += label_width as u16 + 2;
+    }
+}
+
 pub fn render(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let chunks = Layout::default()
@@ -978,15 +1089,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
             Constraint::Length(3),
         ])
         .split(area);
-    app.tab_area = chunks[0];
-    let tabs = Tabs::new(vec!["Session", "Permissions", "Settings"])
-        .select(match app.tab {
-            Tab::Session => 0,
-            Tab::Permissions => 1,
-            Tab::Settings => 2,
-        })
-        .block(Block::default().borders(Borders::ALL).title("StudioLeash"));
-    frame.render_widget(tabs, chunks[0]);
+    render_tabs(app, frame, chunks[0]);
 
     match app.tab {
         Tab::Session => render_session(app, frame, chunks[1]),
@@ -994,11 +1097,19 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         Tab::Settings => render_settings(app, frame, chunks[1]),
     }
 
-    let footer = Paragraph::new(
-        "Tab switch  1/2/3 tabs  Up/Down select  PageUp/PageDown page  Enter open  Left/Right or Space cycle rule  S set all  A allow D deny in popups  C copy  Esc back  Q quit",
-    )
-    .block(Block::default().borders(Borders::ALL).title("Keys"))
-    .alignment(Alignment::Center);
+    let footer_inner = chunks[2].width.saturating_sub(2);
+    app.footer_inner_width = footer_inner;
+    let footer = if footer_needs_marquee(footer_inner) {
+        Paragraph::new(marquee_window(footer_inner, app.marquee_offset))
+            .block(Block::default().borders(Borders::ALL).title("Keys"))
+    } else {
+        // The text fits: it stays still, centred, and any marquee
+        // offset is forgotten.
+        app.marquee_offset = 0;
+        Paragraph::new(FOOTER_TEXT)
+            .block(Block::default().borders(Borders::ALL).title("Keys"))
+            .alignment(Alignment::Center)
+    };
     frame.render_widget(footer, chunks[2]);
 
     if let Some(popup) = &mut app.popup {
@@ -1006,33 +1117,76 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     }
 }
 
+fn line_plain(line: &Line) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// Rows `text` takes when wrapped at `width` columns. A word longer
+/// than the width is split across rows. Conservative for long words
+/// (it does not fill the rest of the current row first), so a box
+/// sized from it never clips the last wrapped row.
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for word in text.split_whitespace() {
+        let word_width = word.width();
+        if word_width == 0 {
+            continue;
+        }
+        let need = if col == 0 {
+            word_width
+        } else {
+            col + 1 + word_width
+        };
+        if need <= width {
+            col = need;
+        } else if word_width <= width {
+            rows += 1;
+            col = word_width;
+        } else {
+            if col > 0 {
+                rows += 1;
+            }
+            let chunks = word_width.div_ceil(width);
+            rows += chunks - 1;
+            let rem = word_width % width;
+            col = if rem == 0 { width } else { rem };
+        }
+    }
+    rows
+}
+
 fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(8),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
-        .split(area);
     let (studio_text, studio_color) = studio_word(&app.studio.phase);
     let (tunnel_text, tunnel_color) = tunnel_word(&app.tunnel.phase);
-    let mut status_lines = vec![
-        Line::from(vec![
+    // One status row: Studio, Tunnel, Agent. Detail text follows
+    // only while something is down (or a call is still running in
+    // Studio after its wait ended, RT-04, RT-05). While all is up
+    // the status box is one row high and the log gets the space.
+    let mut status_lines = vec![Line::from({
+        let mut spans = vec![
             Span::raw("Studio: "),
             Span::styled(studio_text, Style::default().fg(studio_color)),
-        ]),
-        Line::from(sanitize_for_terminal(&app.studio.detail)),
-        Line::from(vec![
-            Span::raw("Tunnel: "),
+            Span::raw("  Tunnel: "),
             Span::styled(tunnel_text, Style::default().fg(tunnel_color)),
-        ]),
-        Line::from(sanitize_for_terminal(&app.tunnel.detail)),
-        agent_line(&app.agent),
-    ];
+            Span::raw("  "),
+        ];
+        spans.extend(agent_spans(&app.agent));
+        spans
+    })];
+    if app.studio.phase == StudioPhase::Down && !app.studio.detail.is_empty() {
+        status_lines.push(Line::from(sanitize_for_terminal(&app.studio.detail)));
+    }
+    if matches!(app.tunnel.phase, TunnelPhase::Down | TunnelPhase::Missing)
+        && !app.tunnel.detail.is_empty()
+    {
+        status_lines.push(Line::from(sanitize_for_terminal(&app.tunnel.detail)));
+    }
     if let Some(running) = &app.running_call {
-        // A call Studio is still running after its wait ended stays
-        // visible here, with how to release its gate (RT-04, RT-05).
         status_lines.push(Line::from(vec![
             Span::raw("Call: "),
             Span::styled(
@@ -1041,27 +1195,65 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
             ),
         ]));
     }
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let status_rows: usize = status_lines
+        .iter()
+        .map(|line| wrapped_rows(&line_plain(line), inner_width))
+        .sum();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length((status_rows + 2) as u16),
+            Constraint::Length(3),
+            Constraint::Min(0),
+        ])
+        .split(area);
     let status = Paragraph::new(status_lines)
         .block(Block::default().borders(Borders::ALL).title("Status"))
         .wrap(Wrap { trim: true });
     frame.render_widget(status, chunks[0]);
 
+    // Button widths follow the label lengths, so no label is cut
+    // at narrower widths. Below 60 columns the longest labels drop
+    // their tails; below 40 they drop the key hints too.
+    let labels: [(&str, AppAction); 4] = if area.width >= 60 {
+        [
+            ("Reconnect Studio (R)", AppAction::ReconnectStudio),
+            ("Kick", AppAction::Kick),
+            ("Copy Invite", AppAction::CopyInvite),
+            ("Quit (Q)", AppAction::Quit),
+        ]
+    } else if area.width >= 40 {
+        [
+            ("Reconnect (R)", AppAction::ReconnectStudio),
+            ("Kick", AppAction::Kick),
+            ("Copy Invite", AppAction::CopyInvite),
+            ("Quit (Q)", AppAction::Quit),
+        ]
+    } else {
+        [
+            ("Reconnect", AppAction::ReconnectStudio),
+            ("Kick", AppAction::Kick),
+            ("Copy", AppAction::CopyInvite),
+            ("Quit", AppAction::Quit),
+        ]
+    };
+    let total_weight: u16 = labels
+        .iter()
+        .map(|(label, _)| label.width() as u16 + 2)
+        .sum();
+    let constraints: Vec<Constraint> = labels
+        .iter()
+        .map(|(label, _)| {
+            let weight = label.width() as u16 + 2;
+            Constraint::Percentage((weight * 100 / total_weight.max(1)).max(1))
+        })
+        .collect();
     let buttons = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-            Constraint::Percentage(25),
-        ])
+        .constraints(constraints)
         .split(chunks[1]);
     app.button_areas.clear();
-    let labels = [
-        ("Reconnect Studio (R)", AppAction::ReconnectStudio),
-        ("Kick", AppAction::Kick),
-        ("Copy Invite", AppAction::CopyInvite),
-        ("Quit (Q)", AppAction::Quit),
-    ];
     for (index, (label, action)) in labels.iter().enumerate() {
         let widget = Paragraph::new(*label)
             .block(Block::default().borders(Borders::ALL))
@@ -1099,11 +1291,7 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
         })
         .collect();
     let log = Paragraph::new(visible)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Log (Up/Down select, Enter open)"),
-        )
+        .block(Block::default().borders(Borders::ALL).title("Log"))
         .wrap(Wrap { trim: false });
     frame.render_widget(log, chunks[2]);
 }
@@ -1131,45 +1319,45 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
 
     if app.permission_rows.is_empty() {
         app.permission_rows_area = Rect::default();
-        let text = "No tools yet. Tools appear here as Studio sends them, and each starts at Ask.";
-        let hint = app
-            .permission_note
-            .clone()
-            .unwrap_or_else(|| "No rules file yet.".to_owned());
-        let widget = Paragraph::new(format!(
-            "{}\n\n{}",
-            sanitize_for_terminal(text),
-            sanitize_for_terminal(&hint)
-        ))
-        .block(Block::default().borders(Borders::ALL).title("Permissions"))
-        .wrap(Wrap { trim: true });
+        let mut lines = vec![Line::from("No tools yet.")];
+        if let Some(note) = &app.permission_note {
+            lines.push(Line::from(sanitize_for_terminal(note)));
+        }
+        let widget = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title("Permissions"))
+            .wrap(Wrap { trim: true });
         frame.render_widget(widget, chunks[1]);
         return;
     }
 
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
-        .split(chunks[1]);
-    app.permission_rows_area = rows[1];
-
-    let note = match &app.permission_note {
-        Some(note) => sanitize_for_terminal(note),
-        None => {
-            "Click or press Left/Right to cycle a rule. Rules are saved as you set them.".to_owned()
+    // A rules-file note gets a box sized to its wrapped height.
+    // With no note there is no box at all: the list gets the rows.
+    let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
+    let (list_area, note_area) = match &app.permission_note {
+        Some(note) => {
+            let note = sanitize_for_terminal(note);
+            let note_height = (wrapped_rows(&note, inner_width) + 2) as u16;
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(note_height), Constraint::Min(0)])
+                .split(chunks[1]);
+            frame.render_widget(
+                Paragraph::new(note)
+                    .block(Block::default().borders(Borders::ALL).title("Rules"))
+                    .wrap(Wrap { trim: true }),
+                parts[0],
+            );
+            (parts[1], Some(parts[0]))
         }
+        None => (chunks[1], None),
     };
-    frame.render_widget(
-        Paragraph::new(note)
-            .block(Block::default().borders(Borders::ALL).title("Rules"))
-            .wrap(Wrap { trim: true }),
-        rows[0],
-    );
+    let _ = note_area;
+    app.permission_rows_area = list_area;
 
     // The list scrolls, so a tool past the window height is still
     // reachable with the keyboard or the mouse. The window follows the
     // selection and never leaves it off screen.
-    let visible = rows[1].height.saturating_sub(2).max(1) as usize;
+    let visible = list_area.height.saturating_sub(2).max(1) as usize;
     app.permission_visible_rows = visible;
     let total = app.permission_rows.len();
     let max_start = total.saturating_sub(visible);
@@ -1198,15 +1386,31 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
             } else {
                 "  "
             };
+            // Tool names are encoded faithfully here (RT-11):
+            // two tools whose names differ only in an unsafe
+            // character are separate rows and must not look like
+            // the same row twice. A name too long for the width is
+            // cut with an ellipsis so the rule word always fits.
+            let escaped = markup::escape_display_name(&row.tool);
+            let room = inner_width.saturating_sub(marker.width() + 1 + word.width() + 1);
+            let shown = if escaped.width() > room && room > 0 {
+                let mut cut = String::new();
+                let mut used = 0usize;
+                for c in escaped.chars() {
+                    let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                    if used + w + 1 > room {
+                        break;
+                    }
+                    cut.push(c);
+                    used += w;
+                }
+                cut.push('\u{2026}');
+                cut
+            } else {
+                escaped
+            };
             Line::from(vec![
-                // Tool names are encoded faithfully here (RT-11):
-                // two tools whose names differ only in an unsafe
-                // character are separate rows and must not look like
-                // the same row twice.
-                Span::raw(format!(
-                    "{marker}{} ",
-                    markup::escape_display_name(&row.tool)
-                )),
+                Span::raw(format!("{marker}{shown} ")),
                 Span::styled(word, Style::default().fg(color)),
             ])
         })
@@ -1221,27 +1425,23 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
     } else {
         "Tools".to_owned()
     };
-    let list = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(list, rows[1]);
+    let list = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(list, list_area);
 }
 
-fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
+fn render_settings(app: &mut App, frame: &mut Frame, area: Rect) {
     let on_off = |value: bool| if value { "on" } else { "off" };
     let row_text = |row: SettingRow| match row {
-        SettingRow::AutoUpdate => format!(
-            "Auto Update: {} (checks at startup)",
-            on_off(app.settings.auto_update)
-        ),
-        SettingRow::AskTimeout => format!(
-            "Ask Timeout: {} seconds (capped at 60; applies at next start)",
-            app.settings.ask_timeout_secs
-        ),
-        SettingRow::SaveLogs => format!(
-            "Save Logs To File: {} (no keys or tunnel URL)",
-            on_off(app.settings.save_logs_to_file)
-        ),
+        SettingRow::AutoUpdate => format!("Auto Update: {}", on_off(app.settings.auto_update)),
+        SettingRow::AskTimeout => {
+            format!("Ask Timeout: {} seconds", app.settings.ask_timeout_secs)
+        }
+        SettingRow::SaveLogs => {
+            format!(
+                "Save Logs To File: {}",
+                on_off(app.settings.save_logs_to_file)
+            )
+        }
         SettingRow::CopyInvite => format!(
             "Copy Invite On Start: {}",
             on_off(app.settings.copy_invite_on_start)
@@ -1268,7 +1468,6 @@ fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
             style,
         )));
     }
-    lines.push(Line::from(""));
     lines.push(Line::from(format!(
         "App version: {}",
         sanitize_for_terminal(&app.app_version)
@@ -1288,11 +1487,25 @@ fn render_settings(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(note) = &app.settings_note {
         lines.push(Line::from(sanitize_for_terminal(note)));
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(
-        "Up/Down choose a row. Enter or Space changes it. Updates are checked at startup or when you press Check For Updates. Installing ends a live session after a warning.",
-    ));
-    let widget = Paragraph::new(lines)
+    // On a short terminal the tab scrolls with the selection
+    // instead of cutting the last lines off: the window always
+    // contains the selected row, and moving to the last row
+    // brings the lines below it into view.
+    let visible = area.height.saturating_sub(2).max(1) as usize;
+    let max_start = lines.len().saturating_sub(visible);
+    if app.settings_window_start > max_start {
+        app.settings_window_start = max_start;
+    }
+    if app.settings_selected < app.settings_window_start {
+        app.settings_window_start = app.settings_selected;
+    } else if app.settings_selected >= app.settings_window_start + visible {
+        app.settings_window_start = app.settings_selected + 1 - visible;
+    }
+    if app.settings_window_start > max_start {
+        app.settings_window_start = max_start;
+    }
+    let start = app.settings_window_start;
+    let widget = Paragraph::new(lines[start..(start + visible).min(lines.len())].to_vec())
         .block(Block::default().borders(Borders::ALL).title("Settings"))
         .wrap(Wrap { trim: true });
     frame.render_widget(widget, area);
@@ -1337,18 +1550,15 @@ fn render_detail_view(frame: &mut Frame, area: Rect, view: &mut DetailView) {
         let allow = if view.saw_end {
             "A allow"
         } else {
-            "A allow (scroll to the end)"
+            "A allow (end not shown)"
         };
         text.push(Line::from(vec![
             Span::styled(allow, Style::default().fg(Color::Yellow)),
-            Span::styled(
-                "  D deny  C copy  Up/Down/PageUp/PageDown scroll",
-                Style::default().fg(Color::Yellow),
-            ),
+            Span::styled("  D deny  C copy", Style::default().fg(Color::Yellow)),
         ]));
     } else {
         text.push(Line::from(Span::styled(
-            "C copy  Esc back  Up/Down/PageUp/PageDown scroll",
+            "C copy  Esc back",
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -1405,37 +1615,34 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &mut Popup) {
         Popup::CloudflaredMissing { detail } => (
             "cloudflared not found",
             format!(
-                "{}\n\nInstall (I): download the official release into AppData.\nLocate (L): enter a path.\nQuit (Q): close StudioLeash.",
+                "{}\n\nInstall (I)\nLocate (L)\nQuit (Q)",
                 sanitize_for_terminal(detail)
             ),
         ),
         Popup::LocateCloudflared { input, error } => (
             "Locate cloudflared",
             format!(
-                "Enter the full path to cloudflared.exe, then press Enter.\nEsc goes back.\n\nPath: {}\n{}",
+                "Path: {}\n{}",
                 sanitize_for_terminal(input),
                 sanitize_for_terminal(error)
             ),
         ),
-        Popup::TunnelAlert { message } => (
-            "Tunnel",
-            format!("{}\n\nPress Enter to dismiss.", sanitize_for_terminal(message)),
-        ),
+        Popup::TunnelAlert { message } => ("Tunnel", sanitize_for_terminal(message)),
         Popup::AdmissionPending { name } => (
             "Agent admission",
             format!(
-                "Agent \"{}\" wants to join.\n\nAccept (A): admit this agent and close registration.\nDeny (D): refuse this agent and keep the seat free.\n\nIf nobody decides, this request denies itself after the timeout (60 seconds by default).",
+                "Agent \"{}\" wants to join.\n\nAccept (A)\nDeny (D)\nDenies itself after timeout.",
                 sanitize_for_terminal(name)
             ),
         ),
         Popup::FirstLaunch => (
             "Updates",
-            "Check for updates when StudioLeash starts?\n\nYes (Y): check at each start and ask before installing. Updates are never installed without asking.\nNo (N): keep checking off. You can still press Check For Updates in Settings.\n\nYou can change this later in Settings.".to_owned(),
+            "Check for updates at start?\n\nYes (Y)\nNo (N)".to_owned(),
         ),
         Popup::UpdateAvailable { version } => (
             "Update available",
             format!(
-                "StudioLeash {} is available. You run {}.\n\nInstall (I): download, check the SHA-256, install, then open the new version.\nLater (L): keep this version.",
+                "StudioLeash {} is available. You run {}.\n\nInstall (I)\nLater (L)",
                 sanitize_for_terminal(version),
                 crate::VERSION
             ),
@@ -1443,7 +1650,7 @@ fn render_popup(frame: &mut Frame, area: Rect, popup: &mut Popup) {
         Popup::ConfirmInstall { version } => (
             "End the live session?",
             format!(
-                "Installing {} closes StudioLeash. A live agent session ends: the tunnel closes, and the agent must join again with the new invite.\n\nInstall now (Y) or keep this session (N).",
+                "Installing {} ends the live session.\n\nInstall (Y)\nKeep session (N)",
                 sanitize_for_terminal(version)
             ),
         ),
@@ -1485,10 +1692,62 @@ mod tests {
     }
 
     fn draw(app: &mut App) -> String {
-        let backend = TestBackend::new(100, 30);
+        draw_at(app, 100, 30)
+    }
+
+    fn draw_at(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal.draw(|frame| render(app, frame)).expect("draw");
         format!("{}", terminal.backend())
+    }
+
+    /// Text inside the popup rect only, so the tab behind a popup
+    /// cannot interleave with a wrapped popup phrase.
+    fn popup_flat(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(app, frame)).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let rect = popup_area(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        let mut text = String::new();
+        for y in rect.y..rect.y + rect.height {
+            for x in rect.x..rect.x + rect.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        flattened(&text)
+    }
+
+    /// Buffer text with box borders removed and whitespace runs
+    /// collapsed, so a phrase wrapped across rows still compares
+    /// equal to itself.
+    fn flattened(text: &str) -> String {
+        // The test backend quotes each row; those quotes are not
+        // screen text either.
+        let clean: String = text
+            .chars()
+            .filter(|c| !matches!(c, '│' | '┌' | '└' | '┐' | '┘' | '─' | '"'))
+            .collect();
+        clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) -> Option<AppAction> {
+        on_mouse(
+            app,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        )
     }
 
     #[test]
@@ -1567,8 +1826,34 @@ mod tests {
         assert!(text.contains("Kick"), "{text}");
         assert!(text.contains("Copy Invite"), "{text}");
         assert!(text.contains("Quit"), "{text}");
+        // One row, words only: the detail sentences are gone while
+        // everything is up.
+        assert!(text.contains("Studio: Up"), "{text}");
+        assert!(text.contains("Tunnel: Up"), "{text}");
+        assert!(text.contains("Agent: Waiting"), "{text}");
+        assert!(!text.contains("Studio up."), "{text}");
+        assert!(!text.contains("Tunnel up."), "{text}");
         assert!(!text.contains("trycloudflare.com"), "URL leaked: {text}");
         assert!(!text.contains("secret"), "URL leaked: {text}");
+    }
+
+    #[test]
+    fn session_help_text_shows_only_when_something_is_down() {
+        let mut app = App::new("0.1.0".to_owned());
+        app.studio.phase = StudioPhase::Down;
+        app.studio.detail = "Studio closed. Turn on Enable Studio as MCP server.".to_owned();
+        app.tunnel.phase = TunnelPhase::Up;
+        app.tunnel.detail = "Tunnel up.".to_owned();
+        let text = draw(&mut app);
+        assert!(text.contains("Studio: Down"), "{text}");
+        assert!(text.contains("Enable Studio as MCP server"), "{text}");
+        assert!(!text.contains("Tunnel up."), "{text}");
+
+        // All up again: the help text goes with the down state.
+        app.studio.phase = StudioPhase::Up;
+        app.studio.detail = "Studio closed. Turn on Enable Studio as MCP server.".to_owned();
+        let text = draw(&mut app);
+        assert!(!text.contains("Enable Studio as MCP server"), "{text}");
     }
 
     #[test]
@@ -1824,7 +2109,7 @@ mod tests {
             popup.opened_at = Instant::now() - Duration::from_secs(1);
         }
         let first = draw(&mut app);
-        assert!(first.contains("scroll to the end"), "{first}");
+        assert!(first.contains("(end not shown)"), "{first}");
         assert_eq!(on_key(&mut app, crossterm::event::KeyCode::Char('a')), None);
         // Deny is always there.
         assert_eq!(
@@ -1836,13 +2121,13 @@ mod tests {
         for _ in 0..40 {
             on_key(&mut app, crossterm::event::KeyCode::PageDown);
             let text = draw(&mut app);
-            if !text.contains("scroll to the end") {
+            if !text.contains("(end not shown)") {
                 break;
             }
         }
         let last = draw(&mut app);
         assert!(last.contains("A allow"), "{last}");
-        assert!(!last.contains("scroll to the end"), "{last}");
+        assert!(!last.contains("(end not shown)"), "{last}");
         assert_eq!(
             on_key(&mut app, crossterm::event::KeyCode::Char('a')),
             Some(AppAction::ApproveCall)
@@ -1934,8 +2219,9 @@ mod tests {
         assert!(text.contains("execute_luau asks for permission"), "{text}");
         assert!(text.contains("60s"), "{text}");
         assert!(text.contains("print('hi')"), "{text}");
-        assert!(text.contains("Allow (A)"), "{text}");
-        assert!(text.contains("Deny (D)"), "{text}");
+        assert!(text.contains("Runs exactly as shown."), "{text}");
+        assert!(text.contains("A allow"), "{text}");
+        assert!(text.contains("D deny"), "{text}");
 
         // The countdown ticks without replacing the popup, and the
         // request te id stays the same.
@@ -2019,10 +2305,11 @@ mod tests {
         let text = draw(&mut app);
         assert!(text.contains("echo"), "{text}");
         assert!(text.contains("Ask"), "{text}");
-        // Registering a tool saved a file, so the tab shows the normal
-        // hint rather than a missing file note.
+        // Registering a tool saved a file, so there is no rules-file
+        // note and no note box: the list gets the rows.
         assert!(!text.contains("Every tool asks"), "{text}");
-        assert!(text.contains("Rules are saved as you set them"), "{text}");
+        assert!(!text.contains("Click or press"), "{text}");
+        assert!(!text.contains("Rules"), "{text}");
 
         // A corrupt store shows the note and still says Ask for the
         // tools it knows about.
@@ -2114,6 +2401,276 @@ mod tests {
             ApprovalOutcome::Cancelled
         );
         assert!(queue.decide(ApprovalDecision::Allow).is_none());
+    }
+
+    #[test]
+    fn tab_clicks_hit_test_the_labels_as_drawn() {
+        let mut app = App::new("0.1.0".to_owned());
+        let _ = draw(&mut app);
+        fn rect_of(app: &App, tab: Tab) -> Rect {
+            app.tab_areas
+                .iter()
+                .find(|(t, _)| *t == tab)
+                .map(|(_, rect)| *rect)
+                .expect("tab label drawn")
+        }
+        // At 100 wide the labels sit at the left. Under the old
+        // thirds split the Settings label fell in the first third
+        // and selected Session.
+        let settings = rect_of(&app, Tab::Settings);
+        assert_eq!(click(&mut app, settings.x, settings.y), None);
+        assert_eq!(app.tab, Tab::Settings);
+
+        let permissions = rect_of(&app, Tab::Permissions);
+        assert_eq!(click(&mut app, permissions.x + 2, permissions.y), None);
+        assert_eq!(app.tab, Tab::Permissions);
+
+        // The empty rest of the tab bar, the gap between labels, and
+        // the border row are not tabs.
+        app.tab = Tab::Session;
+        let session = rect_of(&app, Tab::Session);
+        assert_eq!(click(&mut app, 90, session.y), None);
+        assert_eq!(app.tab, Tab::Session);
+        assert_eq!(click(&mut app, session.x + session.width, session.y), None);
+        assert_eq!(app.tab, Tab::Session);
+        assert_eq!(click(&mut app, session.x, 0), None);
+        assert_eq!(app.tab, Tab::Session);
+    }
+
+    #[test]
+    fn key_bar_marquee_animates_only_when_it_does_not_fit() {
+        // Wide enough for the whole bar: still, and ticks never move it.
+        let mut app = App::new("0.1.0".to_owned());
+        let wide = draw_at(&mut app, 180, 24);
+        assert!(wide.contains(FOOTER_TEXT), "{wide}");
+        assert!(!footer_needs_marquee(178));
+        assert!(!app.tick_marquee(Instant::now() + Duration::from_secs(30)));
+        assert_eq!(app.marquee_offset, 0);
+        assert_eq!(draw_at(&mut app, 180, 24), wide);
+
+        // At 80 wide the bar does not fit. It starts at the first
+        // keys, and ticking scrolls the tail into view.
+        let mut app = App::new("0.1.0".to_owned());
+        let first = draw_at(&mut app, 80, 24);
+        assert!(first.contains("Tab switch"), "{first}");
+        assert!(!first.contains("Q quit"), "{first}");
+        assert!(footer_needs_marquee(78));
+        let start = Instant::now();
+        assert!(!app.tick_marquee(start), "no step before the interval");
+        let mut seen_tail = false;
+        for step in 1..200 {
+            assert!(
+                app.tick_marquee(start + Duration::from_millis(300 * step)),
+                "marquee must step at step {step}"
+            );
+            if draw_at(&mut app, 80, 24).contains("Q quit") {
+                seen_tail = true;
+                break;
+            }
+        }
+        assert!(seen_tail, "the end of the key bar never scrolled in");
+    }
+
+    #[test]
+    fn session_log_gets_the_rows_the_status_box_gave_up() {
+        // Status is one row now, so at 80x24 the log shows lines the
+        // old 8-row status box pushed off screen.
+        let mut app = App::new("0.1.0".to_owned());
+        app.studio.phase = StudioPhase::Up;
+        app.tunnel.phase = TunnelPhase::Up;
+        for index in 0..20 {
+            app.push_log(format!("line-{index:02}"));
+        }
+        let text = draw_at(&mut app, 80, 24);
+        assert!(text.contains("line-11"), "{text}");
+        assert!(text.contains("line-19"), "{text}");
+    }
+
+    #[test]
+    fn every_view_fits_at_80x24_and_narrower() {
+        for (width, height) in [(80u16, 24u16), (64, 20), (48, 18)] {
+            let check = |app: &mut App, needles: &[&str]| {
+                // With a popup open, match inside its rect only;
+                // the tab behind it peeks out around the sides.
+                let text = if app.popup.is_some() {
+                    popup_flat(app, width, height)
+                } else {
+                    draw_at(app, width, height)
+                };
+                let flat = if app.popup.is_some() {
+                    text.clone()
+                } else {
+                    flattened(&text)
+                };
+                // A line wrapped mid-word joins with a space above;
+                // the spaceless form still matches it.
+                let nospace: String = flat.chars().filter(|c| !c.is_whitespace()).collect();
+                for needle in needles {
+                    let needle_nospace: String =
+                        needle.chars().filter(|c| !c.is_whitespace()).collect();
+                    // A popup overlays the tab behind it, so the
+                    // background peeking out at the sides can sit
+                    // between a popup phrase's wrapped rows. Its
+                    // words in order, anywhere on screen, still
+                    // prove the phrase was not cut off.
+                    let flat_tokens: Vec<&str> = flat.split_whitespace().collect();
+                    let mut rest = flat_tokens.iter();
+                    let in_order = needle
+                        .split_whitespace()
+                        .all(|word| rest.by_ref().any(|token| token.contains(word)));
+                    assert!(
+                        flat.contains(needle) || nospace.contains(&needle_nospace) || in_order,
+                        "{width}x{height} missing {needle:?} (flat: {flat:?}):\n{text}"
+                    );
+                }
+            };
+
+            // Session, all up.
+            let mut app = App::new("0.1.0".to_owned());
+            app.studio.phase = StudioPhase::Up;
+            app.tunnel.phase = TunnelPhase::Up;
+            app.push_call(long_record());
+            check(
+                &mut app,
+                &[
+                    "Studio: Up",
+                    "Tunnel: Up",
+                    "Agent: Waiting",
+                    "Reconnect",
+                    "Kick",
+                    "Quit",
+                    "Log",
+                    "execute_luau",
+                ],
+            );
+
+            // Session, Studio down: the full help text fits.
+            let mut app = App::new("0.1.0".to_owned());
+            app.studio.phase = StudioPhase::Down;
+            app.studio.detail = crate::studio::ENABLE_HINT.to_owned();
+            check(
+                &mut app,
+                &[
+                    "Studio: Down",
+                    "Enable Studio as MCP server",
+                    "Reconnect Studio",
+                ],
+            );
+
+            // Permissions, empty and with rows.
+            let mut app = App::new("0.1.0".to_owned());
+            app.tab = Tab::Permissions;
+            check(&mut app, &["No tools yet."]);
+            app.permission_rows = vec![
+                PermissionRow {
+                    tool: "echo".to_owned(),
+                    rule: Rule::Ask,
+                },
+                PermissionRow {
+                    tool: "execute_luau".to_owned(),
+                    rule: Rule::Allow,
+                },
+            ];
+            check(&mut app, &["echo Ask", "execute_luau Allow", "Set all"]);
+
+            // Settings, including the no-releases outcome.
+            let mut app = App::new("0.1.0".to_owned());
+            app.tab = Tab::Settings;
+            app.update_status = UpdateStatus::NoReleases;
+            check(
+                &mut app,
+                &[
+                    "Auto Update:",
+                    "Ask Timeout:",
+                    "Save Logs To File:",
+                    "Copy Invite On Start:",
+                    "Check For Updates",
+                    "App version:",
+                    "Updates: no releases yet",
+                ],
+            );
+            app.settings_note = Some("settings not saved: test".to_owned());
+            check(&mut app, &["settings not saved"]);
+            // Moving to the last row scrolls the tab on a short
+            // terminal rather than cutting the last lines off.
+            app.settings_selected = SETTING_ROWS.len() - 1;
+            check(&mut app, &["Check For Updates"]);
+
+            // Popups.
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::CloudflaredMissing {
+                detail: "cloudflared not found.".to_owned(),
+            });
+            check(&mut app, &["Install (I)", "Locate (L)", "Quit (Q)"]);
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::LocateCloudflared {
+                input: "C:\\tools\\cloudflared.exe".to_owned(),
+                error: String::new(),
+            });
+            check(&mut app, &["Path:", "cloudflared.exe"]);
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::TunnelAlert {
+                message: "Tunnel URL changed. New URL copied to clipboard.".to_owned(),
+            });
+            check(&mut app, &["Tunnel URL changed."]);
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.set_agent(AgentSeat::Pending("agent-one".to_owned()));
+            check(&mut app, &["agent-one", "Accept (A)", "Deny (D)"]);
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::FirstLaunch);
+            check(
+                &mut app,
+                &["Check for updates at start?", "Yes (Y)", "No (N)"],
+            );
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::UpdateAvailable {
+                version: "0.2.0".to_owned(),
+            });
+            check(&mut app, &["is available", "Install (I)", "Later (L)"]);
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.popup = Some(Popup::ConfirmInstall {
+                version: "0.2.0".to_owned(),
+            });
+            check(&mut app, &["ends the live session", "Keep session (N)"]);
+
+            // Approval and log detail popups.
+            let mut app = App::new("0.1.0".to_owned());
+            app.set_approval(Some((approval_request(1), Duration::from_secs(60))));
+            check(
+                &mut app,
+                &[
+                    "execute_luau asks for permission",
+                    "Denies itself in 60s",
+                    "A allow",
+                    "D deny",
+                ],
+            );
+
+            let mut app = App::new("0.1.0".to_owned());
+            app.push_call(CallRecord {
+                summary: "execute_luau".to_owned(),
+                tool: "execute_luau".to_owned(),
+                arguments: vec![DetailLine::plain("print(1)")],
+                result: vec!["1".to_owned()],
+                is_error: false,
+                not_sent: false,
+                outcome: "agent to Studio, ok".to_owned(),
+            });
+            assert_eq!(
+                on_key(&mut app, crossterm::event::KeyCode::Enter),
+                Some(AppAction::OpenLogEntry(0))
+            );
+            check(
+                &mut app,
+                &["Tool: execute_luau", "Result:", "C copy", "Esc back"],
+            );
+        }
     }
 }
 

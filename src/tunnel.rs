@@ -41,7 +41,7 @@ impl TunnelStatus {
             url: None,
             path: None,
             version: None,
-            detail: "Tunnel off.".to_owned(),
+            detail: String::new(),
         }
     }
 }
@@ -706,15 +706,10 @@ pub async fn run_tunnel_supervisor(
         probe_tracker.reset();
         {
             let mut status = handle.write().await;
-            mark_tunnel_not_up(
-                &mut status,
-                TunnelPhase::Starting,
-                "Tunnel starting.".to_owned(),
-            );
+            mark_tunnel_not_up(&mut status, TunnelPhase::Starting, String::new());
             status.path = Some(binary.clone());
             status.version = Some(version.clone());
         }
-        let _ = log.send("Tunnel starting.".to_owned()).await;
         let mut command = tokio::process::Command::new(&binary);
         command
             .arg("tunnel")
@@ -817,10 +812,7 @@ pub async fn run_tunnel_supervisor(
                                     let mut status = handle.write().await;
                                     status.phase = TunnelPhase::Up;
                                     status.url = Some(url.clone());
-                                    status.detail = "Tunnel up.".to_owned();
-                                }
-                                if first_url {
-                                    let _ = log.send("Tunnel up.".to_owned()).await;
+                                    status.detail = String::new();
                                 }
                                 if changed || (first_url && copy_on_start) {
                                     // First URL: copy the invite
@@ -829,27 +821,21 @@ pub async fn run_tunnel_supervisor(
                                     // copy the new URL for an agent
                                     // that stays admitted, or a fresh
                                     // invite if nobody has joined yet.
-                                    let waiting = matches!(
-                                        admission.snapshot().seat,
-                                        AgentSeat::Waiting
-                                    );
+                                    // A successful copy is routine and
+                                    // not logged; a failed one is an
+                                    // error and is.
                                     let message =
                                         tunnel_url_clipboard_text(&admission, &url, changed);
                                     if let Err(err) = clipboard.copy(&message) {
-                                        let _ = log.send(format!("Tunnel up. Clipboard copy failed: {err}")).await;
-                                    } else if waiting {
-                                        let _ = log.send("Tunnel up. Invite copied to clipboard.".to_owned()).await;
-                                    } else {
-                                        let _ = log.send("Tunnel up. New URL copied to clipboard.".to_owned()).await;
+                                        let _ = log
+                                            .send(format!("Clipboard copy failed: {err}"))
+                                            .await;
                                     }
                                 }
-                            } else {
-                                let clean = sanitize_tunnel_line(&line);
-                                let trimmed = clean.trim().to_owned();
-                                if !trimmed.is_empty() {
-                                    let _ = log.send(format!("Tunnel: {trimmed}")).await;
-                                }
                             }
+                            // A line with no tunnel URL is routine
+                            // cloudflared output. It is read only to
+                            // find the URL and never reaches the log.
                         }
                         None => {
                             // Both output pipes closed, so the child is
@@ -886,17 +872,12 @@ pub async fn run_tunnel_supervisor(
                                 );
                             }
                             let _ = log.send(detail).await;
-                                                        kill_child(&mut child).await;
+                            kill_child(&mut child).await;
                             break;
-                        } else if !reachable {
-                            let _ = log
-                                .send(format!(
-                                    "Tunnel URL check failed ({}/{}).",
-                                    probe_tracker.failures(),
-                                    PROBE_FAILURES_TO_RESTART
-                                ))
-                                .await;
                         }
+                        // A failed probe below the restart threshold
+                        // is routine monitoring, not an error yet:
+                        // nothing is logged until the restart.
                     }
                 }
             }
@@ -1126,6 +1107,69 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn routine_tunnel_output_never_reaches_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        use crate::admission::Admission;
+        use crate::clipboard::FakeClipboard;
+
+        let dir =
+            std::env::temp_dir().join(format!("studioleash-tunnel-routine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("fake-cloudflared");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             echo 2026-01-01T00:00:00Z INF Starting tunnel tunnelID=test\n\
+             echo https://abc.trycloudflare.com\n\
+             echo 2026-01-01T00:00:01Z INF Registered tunnel connection\n\
+             sleep 30\n",
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let handle = new_tunnel_handle();
+        let admission = Arc::new(Admission::new(Duration::from_secs(60)).expect("admission"));
+        let clipboard: Arc<dyn crate::clipboard::Clipboard> = Arc::new(FakeClipboard::new());
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_tunnel_supervisor(
+            script,
+            "fake".to_owned(),
+            "http://127.0.0.1:8765".to_owned(),
+            handle.clone(),
+            admission,
+            clipboard,
+            log_tx,
+            shutdown_rx,
+            false,
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handle.read().await.phase != TunnelPhase::Up {
+            assert!(Instant::now() < deadline, "tunnel never came up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Let the routine line after the URL be read too.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+
+        let mut logged = Vec::new();
+        while let Ok(line) = log_rx.try_recv() {
+            logged.push(line);
+        }
+        assert!(
+            logged.is_empty(),
+            "routine tunnel output logged: {logged:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_symlink_to_the_current_dir_is_not_an_allowed_path_dir() {
         // RT-08: canonicalization sees through the symlink.
@@ -1222,7 +1266,7 @@ mod tests {
             url: Some("https://abc.trycloudflare.com".to_owned()),
             path: None,
             version: None,
-            detail: "Tunnel up.".to_owned(),
+            detail: String::new(),
         };
         mark_tunnel_not_up(&mut status, TunnelPhase::Down, "Tunnel died.".to_owned());
         assert_eq!(status.phase, TunnelPhase::Down);

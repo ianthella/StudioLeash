@@ -970,3 +970,111 @@ followed from them. RT-18 stays intended and untouched.
   this phase (process group calls are Unix-only; the Windows
   tunnel kill path is the existing job object plus explicit
   kill). Nothing Windows-only has run by hand on a desktop.
+
+## Owner review fixes (after phase 7)
+
+Seven fixes from the owner. This is not phase 8, which still
+starts only on the owner's say-so.
+
+- Update check with no releases: GitHub answers 404 for
+  `releases/latest` until a release exists. That was shown as a
+  failed check. `updater::check_latest` now returns an
+  `UpdateCheck` outcome (`Available`, `UpToDate`, `NoReleases`)
+  and the latest-release fetch reads the status instead of
+  failing on it. Settings shows "no releases yet". Pure status
+  handling is in `check_result`, tested with canned 404, 200 and
+  500 responses; downstream download fetches still fail on error
+  statuses.
+- Log contents: the screen log and the saved log now hold tool
+  calls, admission events and errors only. Removed every routine
+  line at its source: tunnel starting/up and clipboard-copy
+  successes, every routine cloudflared output line, Studio
+  starting/connected, app start, invite and detail copy
+  successes, rule-change successes, reconnect notices, update
+  available and up-to-date notices, and cloudflared install and
+  locate notices. Clipboard, rule-save, update and tunnel
+  failures stay as errors. An intentional Studio reconnect no
+  longer logs the close it caused. This reverses the RT-06
+  decision to drain Studio stderr into the log: stderr is still
+  piped and drained so the pipe cannot stall Studio, but the
+  lines are now discarded; spawn and connect failures still
+  reach the log through the supervisor. Tunnel probe failures
+  below the restart threshold are no longer logged; the
+  threshold failure and tunnel death still are. A unix test
+  runs the real tunnel supervisor against a fake cloudflared
+  that prints routine lines around a URL and asserts the log
+  channel stays empty.
+- Tab clicks: the thirds split in `on_mouse` is gone. The tab
+  bar is drawn label by label (the ratatui `Tabs` widget is no
+  longer used) and each label rect is recorded in
+  `App::tab_areas` as drawn. A click switches tabs only on a
+  label cell. The regression test clicks through the real
+  render: at 100 wide the Settings label sits in the left third
+  and must select Settings, while the empty bar, the gap
+  between labels and the border row select nothing.
+- Instructional and chatty text: removed from the UI. The
+  Settings footer line, the Rules note ("Click or press..."),
+  the Log title hint, detail-view scroll hints, popup
+  explanations ("Press Enter to dismiss", "Enter the full
+  path...") and Settings row parentheticals are gone; popup
+  bodies are now the label choices only. The key bar is the one
+  place keys are listed in the TUI. The owner instructed adding
+  the rule to `agents/master.md`, which was done, with the
+  matching UI, Cloudflared and Updates lines updated. Help
+  text that explains a down state (the Studio enable hint, a
+  tunnel down or missing detail) stays, per the next item.
+  Console mode keeps its command list and its unknown-command
+  error; it has no key bar.
+- Session status: one row, `Studio: Up  Tunnel: Up  Agent:
+  Waiting`, with each word coloured as before. `Studio up.` and
+  `Tunnel up.` are gone, as are the other up, starting and off
+  detail sentences. Detail lines follow only while Studio is
+  Down, the tunnel is Down or Missing, or a call is still
+  running in Studio after its wait ended. The status box is
+  sized to its wrapped rows, so while all is up it is three
+  rows high and the log gets the rows the old eight-row box
+  held. Session button widths now follow label lengths, with
+  shorter labels below 60 and 40 columns, so `Reconnect Studio
+  (R)` is not cut at 80 wide.
+- Cut-off text: every view checked through the real render at
+  80x24, 64x20 and 48x18 (`every_view_fits_at_80x24_and_narrower`):
+  Session up and down, Permissions empty and with rows,
+  Settings (including a settings note), and every popup kind at
+  each size. Fixes made on the way: the Permissions note box
+  exists only when there is a note and is sized to its wrapped
+  height, permission rows cut an overlong tool name with an
+  ellipsis so the rule word always fits, the detail footer lost
+  its scroll hint, and Settings scrolls with the selection on a
+  short terminal instead of cutting the last lines off.
+- Key bar marquee: when the footer text is wider than the bar
+  it scrolls one column every 250 ms through a three-space gap
+  back to the start, driven by `App::tick_marquee` from the main
+  loop. When it fits it is centred and still and the offset is
+  forgotten. This is the one exception to redraw-on-change,
+  recorded in `master.md`. The test draws at 180 wide (static,
+  ticks never advance) and at 80 wide (the tail, `Q quit`,
+  scrolls into view).
+
+### Failures and corrections this round
+
+- The reconnect-gate integration test waited for the console
+  line `Reconnecting Studio`, which the log policy removed. It
+  now waits for the late record of the timed-out call, which
+  is what proves the reconnect took effect.
+- The approval integration test asserted the console echo
+  contained `allow or denycall` instructional text. That
+  assertion was removed with the text; the echo is still
+  checked for the tool and its arguments.
+- The narrow-size test first matched against the whole buffer,
+  where the screen behind a popup interleaves with wrapped
+  popup rows and the test backend's per-row quotes break
+  phrases. Popup checks now extract the popup rect from the
+  real buffer. One log-detail subcase first used the 80-line
+  record, whose result is correctly below the fold; it uses a
+  short record and the scrollable long case stays covered by
+  the existing detail tests.
+- Local results (Linux sandbox, rustup stable 1.101.0 in
+  `~/.cargo/bin`; the sandbox default cargo 1.85.1 is below
+  the crate MSRV 1.88): fmt clean, clippy `-D warnings`
+  clean, 187 unit and 20 integration tests pass. Windows
+  verification is CI only, as before.

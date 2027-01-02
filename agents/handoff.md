@@ -1,48 +1,53 @@
 # Handoff
 
-Phase 7 is done. Every phase 6 finding RT-01 to RT-17 is fixed,
-each with a regression test. RT-18 is intended behaviour and was
-left alone. Statuses and test names are in the "Phase 7 fix
-status" section of `agents/redteam.md`; decisions and the two
-behaviour reversals (RT-04 gate holding, Ask Timeout applying at
-once) are in the Phase 7 section of `agents/decisions.md`. Read
-both before touching the bridge timeout or kick paths, the
-saved-log redactor, admission, or cloudflared install.
+Phase 7 is done (see the Phase 7 sections of `agents/decisions.md`
+and the fix status in `agents/redteam.md`). Seven owner review
+fixes are done on top of it. They are not phase 8: phase 8 still
+starts only on the owner's say-so. Decisions for the seven fixes,
+including the reversal of the RT-06 stderr-to-log decision, are
+in the "Owner review fixes (after phase 7)" section of
+`agents/decisions.md`. Read that section plus the Phase 7 section
+before touching the log, the tab bar, the key bar, or the updater
+check.
+
+## The seven fixes, in short
+
+1. Update check with no published release: GitHub 404 for
+   `releases/latest` is now its own outcome. Settings shows
+   "no releases yet" instead of a failed check.
+2. The log, on screen and in the saved file, holds tool calls,
+   admission events and errors only. Routine tunnel and Studio
+   output (starting, up, connected, cloudflared output lines,
+   Studio stderr) never reaches it. Studio stderr is still
+   drained so the pipe cannot stall, then discarded.
+3. Tab clicks hit-test the labels as drawn. No thirds split.
+4. No instructional or chatty text in the UI. The rule is in
+   `agents/master.md` (the owner instructed adding it there).
+5. Session status is one row: Studio, Tunnel, Agent. Help text
+   shows only while something is down. The log gets the rows
+   the old status box held.
+6. Every view checked at 80x24, 64x20 and 48x18 through the real
+   render path. Settings scrolls on short terminals; permission
+   rows keep their rule word visible at any width.
+7. The key bar scrolls as a marquee when it does not fit, and
+   only then. When it fits it is centred and still.
 
 ## Repo state
 
-- Branch `main`. Phase 7 changes: `src/admission.rs` (generation,
-  cooldown, failure delay, request-start deadline),
-  `src/bridge.rs` (background calls holding the gate, activity
-  record, live Ask Timeout), `src/server.rs` (RT-12 register
-  handling), `src/studio.rs` and `src/studio_supervisor.rs`
-  (RT-06 stderr drain, Reconnect Studio respawn), `src/tunnel.rs`
-  (RT-08 digest verify and canonical PATH checks, RT-09 URL
-  forms, RT-16 killed probes), `src/saved_log.rs` (RT-02),
-  `src/markup.rs` (RT-07 ranges, faithful display escaping),
-  `src/log_view.rs` and `src/approval.rs` (RT-03),
-  `src/permissions.rs` and `src/settings.rs` (RT-10, RT-11,
-  RT-14), `src/updater.rs` (RT-13, RT-14, RT-17),
-  `src/single_instance.rs` (RT-01), `src/app.rs` (Reconnect
-  Studio button, running-call line), `src/main.rs` (wiring,
-  console `reconnect` command, RT-15 shutdown), tests, and the
-  phase notes. `agents/master.md` was not changed. `README.md`
-  wording was updated where Retry became Reconnect Studio.
-- Retry Studio is now Reconnect Studio everywhere (button, `R`
-  key, console `reconnect` command, hints). Pressing it while
-  Studio is up closes the connection and respawns; that is the
-  force release for a gate held by a still-running call (RT-04).
-- The test env vars `STUDIOLEASH_INSTANCE_NAME` and
-  `STUDIOLEASH_DATA_DIR` are read only in debug builds. The
-  integration harness spawns debug builds, so tests are
-  unaffected; a release build ignores both.
-- Headline behaviour changes for the next reader: a tool timeout
-  answers at once but the gate stays held until Studio answers
-  or the user reconnects (RT-04); a kick during a running call
-  ends its answer with no Studio result (RT-05); Ask Timeout
-  changes apply to the next call at once; registration slows
-  down after repeated failures and denials (RT-12); cloudflared
-  installs must match GitHub's published SHA-256 digest (RT-08).
+- Branch `main`. Owner-review changes: `src/updater.rs`
+  (`UpdateCheck`, `check_result`), `src/app.rs` (tab labels and
+  hit rects, footer marquee, one-row status, dynamic status box
+  height, narrower button labels, no Rules box without a note,
+  permission row truncation, Settings scroll window, shortened
+  popup and detail text), `src/main.rs` (log sources removed,
+  marquee tick in the loop, update outcomes), `src/tunnel.rs`
+  (routine lines no longer logged, clipboard failure only),
+  `src/studio_supervisor.rs` (no starting, connected or
+  intentional-reconnect log lines; empty detail while up),
+  `src/studio.rs` (stderr drained and discarded),
+  `tests/passthrough.rs` (two waits updated to the removed log
+  lines), `README.md` wording, and the phase notes.
+  `agents/master.md` changed only as the owner instructed.
 
 ## Build and test
 
@@ -53,15 +58,15 @@ cargo test
 cargo build --release
 ```
 
-Phase 7 local results (Linux sandbox, rustup stable 1.101.0 in
-`~/.cargo/bin`; the sandbox default cargo 1.85.1 is below the
-crate MSRV 1.88): fmt clean, clippy clean, 180 unit and 20
-integration tests pass. Debug builds needed
+Local results for the owner-review fixes (Linux sandbox, rustup
+stable 1.101.0 in `~/.cargo/bin`; the sandbox default cargo
+1.85.1 is below the crate MSRV 1.88): fmt clean, clippy clean,
+187 unit and 20 integration tests pass. Debug builds needed
 `CARGO_PROFILE_DEV_DEBUG=0` to link comfortably on this sandbox.
 The Windows target cannot be built on the Linux sandbox (`ring`
 needs an MSVC C compiler), so Windows-only code is verified by
-the CI Windows job only. CI result for the phase 7 commits is
-recorded at the end of the Phase 7 section of
+the CI Windows job only. CI result for these commits is recorded
+at the end of the owner-review section of
 `agents/decisions.md`.
 
 ## Try it with the fake server (no Studio needed)
@@ -72,56 +77,36 @@ target\release\fake_studio_mcp.exe
 target\release\studioleash.exe --no-tunnel --studio-command target\release\fake_studio_mcp.exe
 ```
 
-Register, accept, `tools/list`, `echo`, the approval popup, and
-the corrupt permissions file behave as in earlier phases. Phase
-7 behaviours worth trying by hand: a `sleep` call past
-`--tool-timeout-secs` (the gate stays held; Reconnect Studio
-releases it), a kick during a `sleep` call in console mode, and
-repeated wrong join keys at `/register` (replies slow down).
+Worth an eyeball on a real terminal: resize below the key bar
+width and above it (scrolls, then still), click each tab label
+and the empty tab bar, run at 80x24 and narrower, let Studio
+stay down to see the help text take its rows, and start a
+session with Save Logs To File on and confirm the saved log
+holds only tool calls, admission events and errors.
 
 ## Still untested
 
-Real Studio, real tunnel, and Windows (phase 7 was tested
-against the fake Studio server and canned bodies only):
+Real Studio, real tunnel, and Windows (tested against the fake
+Studio server, fake cloudflared scripts, canned HTTP statuses
+and the ratatui test backend only):
 
-- RT-04 and RT-05 against real Studio: a long real call (for
-  example a playtest or generation tool) past the timeout, then
-  Reconnect Studio, confirming the gate releases and the new
-  connection works. The fake server sleep is a stand-in.
-- RT-08 end to end on Windows: install cloudflared through the
-  popup with the live GitHub release (digest match), and once
-  with a tampered body or digest source to see the refusal.
-  The digest shape was confirmed against the live API in phase
-  7 (tag 2026.12.2 at the time), but no live install ran.
-- RT-16 on Windows: close the window with a fake `cloudflared`
-  whose `--version` hangs, and with a fake that spawns its own
-  child, and confirm the job object reaps both. Unix now kills
-  the probe child and the tunnel process group directly.
-- The `launch_new` fix end to end on Windows: publish a test
-  release, install the update, and confirm the new exe opens in
-  its own console and survives the old window closing.
-- Real clipboard contents on a desktop (Xvfb could not read them
-  back; RT-18 is code-read only, and unchanged).
-- Real cloudflared output lines against `parse_tunnel_url` and
-  `sanitize_tunnel_line` (RT-09 used planted line shapes,
-  including the trailing path and query forms).
-- Real Studio behaviour with `studio_id` arguments and multiple
-  Studio instances: rules key on tool name only, and arguments
-  pass through verbatim, so an admitted agent can address any
-  instance Studio exposes. Confirm that matches the owner's
-  intent for the multi-instance case in the Roblox docs. The
-  docs page was re-read in phase 7; it confirms the server is a
-  local stdio process with a dynamic tool list and a `studio_id`
-  argument on every real tool call.
-- TUI by eye on a real desktop for the RT-03 spoof shapes and
-  the new Session tab running-call line; checks so far are unit
-  tests and pty scrapes.
-- Everything still open from phase 5: updater end to end on
-  Windows (swap, rollback, breakaway, `.old` cleanup), live
-  GitHub release check from a user machine, saved log under a
-  real tunnel session, and console mode having no saved log or
-  update popups (deliberate; owner to confirm it still reads
-  right).
+- The seven fixes by eye and by mouse on a real Windows desktop:
+  tab label clicks, the marquee at several widths, every tab at
+  80x24 and narrower, and the saved log after a real session
+  with the tunnel up.
+- A live update check from a user machine while the repo has no
+  release (the 404 path is unit tested with a canned status and
+  body only), and the first real release check once a tag
+  exists.
+- Everything still open from phase 7: RT-04 and RT-05 against
+  real Studio, RT-08 install end to end on Windows, RT-16 on
+  Windows, the `launch_new` fix end to end, real clipboard
+  contents, real cloudflared output lines against
+  `parse_tunnel_url`, real Studio with `studio_id` arguments
+  and multiple Studio instances, and everything still open
+  from phase 5 (updater swap and rollback on Windows, saved log
+  under a real tunnel session, console mode having no saved
+  log).
 
 ## Review follow up
 
@@ -136,4 +121,5 @@ Wait for the owner. Phase 8 starts only on the owner's say-so.
 Before any real release, the owner should decide the first
 version number and push the real tag, as recorded in phase 5,
 and give the phase 7 behaviours (RT-04 reconnect release, RT-08
-install) one pass on a Windows desktop with real Studio.
+install) and the owner-review UI changes one pass on a Windows
+desktop with real Studio.

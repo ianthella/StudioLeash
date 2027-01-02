@@ -188,8 +188,8 @@ tools/call examples.
 
 The Settings tab (press 3) holds Auto Update, Ask Timeout, Save Logs To
 File, Copy Invite On Start, the cloudflared path and version, the app
-version, and Check For Updates. Up/Down choose a row; Enter or Space
-changes it. Settings are saved in `settings.json` in the data folder.
+version, and Check For Updates. Settings are saved in `settings.json`
+in the data folder.
 
 Updates are off until you say otherwise. The first launch asks whether to
 check at each start. StudioLeash checks only at startup (when Auto Update is
@@ -198,10 +198,13 @@ An install downloads the new `StudioLeash.exe`, checks it against the
 published SHA-256, and then replaces the running exe. If the download or
 check fails, the current version keeps running. If an agent is admitted,
 StudioLeash warns first, because the session ends when the app restarts.
-Pre-releases are never offered.
+Pre-releases are never offered. Until the first release is published, a
+check reports that there are no releases yet.
 
-Save Logs To File writes `studioleash.log` in the data folder. Keys and the
-tunnel URL are removed from every line before it is written.
+Save Logs To File writes `studioleash.log` in the data folder. The log
+holds tool calls, admission events and errors only; routine tunnel and
+Studio output is not logged. Keys and the tunnel URL are removed from
+every line before it is written.
 
 ## Test without Studio
 

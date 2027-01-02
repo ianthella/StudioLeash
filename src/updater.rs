@@ -41,6 +41,16 @@ pub struct Release {
     pub checksum_url: String,
 }
 
+/// The result of a latest-release check. `NoReleases` is its own
+/// outcome, not an error and not "up to date": GitHub answers 404
+/// for `releases/latest` until the first release exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheck {
+    Available(Release),
+    UpToDate,
+    NoReleases,
+}
+
 /// Read the latest-release JSON. `Ok(None)` for a draft or pre-release,
 /// which the updater never offers. `Err` for a release that is not
 /// usable (no tag, no exe, no checksum, or a URL outside GitHub).
@@ -187,6 +197,27 @@ fn fetch_text(url: &str, limit: u64) -> Result<String, String> {
         .map_err(|err| format!("could not read GitHub response: {err}"))
 }
 
+/// Like `fetch_text`, but an HTTP error status is returned with its
+/// body instead of failing. The latest-release check needs the
+/// status itself: 404 there means no release exists yet, which is
+/// a result to report, not a failed check.
+fn fetch_text_with_status(url: &str, limit: u64) -> Result<(u16, String), String> {
+    let mut response = crate::tunnel::http_agent(Duration::from_secs(60), false)
+        .get(url)
+        .header("User-Agent", "StudioLeash")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|err| format!("could not reach GitHub: {err}"))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_string()
+        .map_err(|err| format!("could not read GitHub response: {err}"))?;
+    Ok((status, text))
+}
+
 fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut response = crate::tunnel::http_agent(Duration::from_secs(300), true)
         .get(url)
@@ -201,15 +232,29 @@ fn fetch_bytes(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("download failed: {err}"))
 }
 
-/// Ask GitHub for the latest release. `Ok(Some)` only when it is newer
-/// than `current`.
-pub fn check_latest(current: &str) -> Result<Option<Release>, String> {
-    crate::tunnel::ensure_tls_provider();
-    let text = fetch_text(LATEST_API_URL, 1024 * 1024)?;
-    match parse_latest(&text)? {
-        Some(release) if is_newer(current, &release.version) => Ok(Some(release)),
-        _ => Ok(None),
+/// Turn a latest-release response into a check outcome. A 404 is
+/// `NoReleases` (no release has been published yet), a 2xx with a
+/// newer stable release is `Available`, and any other status is an
+/// error naming the status.
+pub fn check_result(status: u16, text: &str, current: &str) -> Result<UpdateCheck, String> {
+    if status == 404 {
+        return Ok(UpdateCheck::NoReleases);
     }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub returned HTTP {status}"));
+    }
+    match parse_latest(text)? {
+        Some(release) if is_newer(current, &release.version) => Ok(UpdateCheck::Available(release)),
+        _ => Ok(UpdateCheck::UpToDate),
+    }
+}
+
+/// Ask GitHub for the latest release. `Available` only when a
+/// stable release is newer than `current`.
+pub fn check_latest(current: &str) -> Result<UpdateCheck, String> {
+    crate::tunnel::ensure_tls_provider();
+    let (status, text) = fetch_text_with_status(LATEST_API_URL, 1024 * 1024)?;
+    check_result(status, &text, current)
 }
 
 /// Download the exe and check it. Returns the bytes only when the
@@ -418,6 +463,33 @@ mod tests {
             "https://example.com/StudioLeash.exe\"",
         );
         assert!(parse_latest(&json).is_err());
+    }
+
+    #[test]
+    fn a_404_from_the_latest_endpoint_means_no_releases_yet() {
+        // With no published release, releases/latest answers 404.
+        // That is its own outcome, not a failed check and not
+        // "up to date".
+        let body = r#"{"message":"Not Found","status":"404"}"#;
+        assert_eq!(
+            check_result(404, body, "0.1.0"),
+            Ok(UpdateCheck::NoReleases)
+        );
+    }
+
+    #[test]
+    fn check_result_distinguishes_available_up_to_date_and_errors() {
+        assert!(matches!(
+            check_result(200, RELEASE, "0.1.0"),
+            Ok(UpdateCheck::Available(_))
+        ));
+        assert_eq!(
+            check_result(200, RELEASE, "0.2.0"),
+            Ok(UpdateCheck::UpToDate)
+        );
+        let err = check_result(500, "boom", "0.1.0").expect_err("500 must fail");
+        assert!(err.contains("500"), "{err}");
+        assert!(!err.contains("404"), "{err}");
     }
 
     #[test]
