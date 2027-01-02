@@ -51,7 +51,7 @@ impl CallRecord {
     pub fn refused(summary: impl Into<String>, tool: &str, reason: &str, outcome: &str) -> Self {
         Self {
             summary: markup::sanitize(&summary.into()),
-            tool: markup::sanitize(tool),
+            tool: markup::escape_display_name(tool),
             arguments: Vec::new(),
             result: markup::display_lines(reason),
             is_error: true,
@@ -325,10 +325,67 @@ impl DetailLine {
 /// and the approval popup for the string values of the arguments.
 pub fn highlighted_argument_lines(text: &str) -> Vec<DetailLine> {
     let luau = markup::looks_like_luau(text);
-    markup::display_lines(text)
-        .into_iter()
-        .map(|line| DetailLine { text: line, luau })
+    text.lines()
+        .map(|line| DetailLine {
+            text: markup::escape_display_line(line),
+            luau,
+        })
         .collect()
+}
+
+/// Pretty print a JSON value for the detail view, escaping strings
+/// and keys the way `json_escape_display` does, so a nested string
+/// cannot break out of its quotes either (RT-03). The first returned
+/// line carries no indent; following lines carry theirs, relative to
+/// where the value starts.
+fn value_lines(value: &serde_json::Value, level: usize) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) => vec![markup::json_escape_display(text)],
+        serde_json::Value::Array(items) if items.is_empty() => vec!["[]".to_owned()],
+        serde_json::Value::Array(items) => {
+            let pad = "  ".repeat(level + 1);
+            let mut lines = vec!["[".to_owned()];
+            let total = items.len();
+            for (index, item) in items.iter().enumerate() {
+                let mut sub = value_lines(item, level + 1);
+                for line in &mut sub {
+                    *line = format!("{pad}{line}");
+                }
+                if index + 1 < total {
+                    if let Some(last) = sub.last_mut() {
+                        last.push(',');
+                    }
+                }
+                lines.extend(sub);
+            }
+            lines.push(format!("{}]", "  ".repeat(level)));
+            lines
+        }
+        serde_json::Value::Object(entries) if entries.is_empty() => vec!["{}".to_owned()],
+        serde_json::Value::Object(entries) => {
+            let pad = "  ".repeat(level + 1);
+            let mut lines = vec!["{".to_owned()];
+            let total = entries.len();
+            for (index, (key, entry)) in entries.iter().enumerate() {
+                let mut sub = value_lines(entry, level + 1);
+                if let Some(first) = sub.first_mut() {
+                    *first = format!("{pad}{}: {first}", markup::json_escape_display(key));
+                }
+                for line in sub.iter_mut().skip(1) {
+                    *line = format!("{pad}{line}");
+                }
+                if index + 1 < total {
+                    if let Some(last) = sub.last_mut() {
+                        last.push(',');
+                    }
+                }
+                lines.extend(sub);
+            }
+            lines.push(format!("{}}}", "  ".repeat(level)));
+            lines
+        }
+        other => vec![other.to_string()],
+    }
 }
 
 /// Turn the arguments object into detail lines, one real line per
@@ -337,6 +394,13 @@ pub fn highlighted_argument_lines(text: &str) -> Vec<DetailLine> {
 /// Luau highlighting, instead of one JSON string full of `\n` escapes.
 /// Everything else stays pretty printed JSON, plain. Nothing is
 /// truncated here: an approval shows the whole request.
+///
+/// The framing is faithful (RT-03): keys and single-line values are
+/// quoted with escapes, so a value cannot pose as a second field and
+/// two different keys never display as the same key. Lines of a
+/// multi-line value carry a `|` gutter after their indent, so no
+/// value line can be mistaken for an argument field either, while
+/// the code itself stays readable.
 pub fn arguments_detail_lines(
     arguments: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<DetailLine> {
@@ -344,42 +408,41 @@ pub fn arguments_detail_lines(
     let entries: Vec<(&String, &serde_json::Value)> = arguments.iter().collect();
     for (index, (key, value)) in entries.iter().enumerate() {
         let comma = if index + 1 == entries.len() { "" } else { "," };
-        let safe_key = markup::sanitize(key);
+        let shown_key = markup::json_escape_display(key);
         match value {
             serde_json::Value::String(text) => {
-                let body = markup::display_lines(text);
+                let body: Vec<&str> = text.lines().collect();
                 let luau = markup::looks_like_luau(text);
                 if body.len() <= 1 {
-                    let one = body.first().cloned().unwrap_or_default();
                     lines.push(DetailLine {
-                        text: format!("  \"{safe_key}\": \"{one}\"{comma}"),
+                        text: format!(
+                            "  {shown_key}: {}{comma}",
+                            markup::json_escape_display(text)
+                        ),
                         luau: false,
                     });
                 } else {
-                    lines.push(DetailLine::plain(format!("  \"{safe_key}\":")));
+                    lines.push(DetailLine::plain(format!("  {shown_key}:")));
                     for line in body {
                         lines.push(DetailLine {
-                            text: format!("    {line}"),
+                            text: format!("    | {}", markup::escape_display_line(line)),
                             luau,
                         });
                     }
                     if !comma.is_empty() {
-                        lines.push(DetailLine::plain("    ,"));
+                        lines.push(DetailLine::plain("  ,"));
                     }
                 }
             }
             other => {
-                let printed = serde_json::to_string_pretty(other)
-                    .unwrap_or_else(|_| "\"arguments could not be shown\"".to_owned());
-                let body = markup::display_lines(&printed);
+                let body = value_lines(other, 0);
                 let total = body.len();
                 for (offset, line) in body.into_iter().enumerate() {
                     let tail = if offset + 1 == total { comma } else { "" };
-                    let prefix = if offset == 0 { "" } else { "  " };
                     let head = if offset == 0 {
-                        format!("  \"{safe_key}\": ")
+                        format!("  {shown_key}: ")
                     } else {
-                        prefix.to_owned()
+                        "  ".to_owned()
                     };
                     lines.push(DetailLine::plain(format!("{head}{line}{tail}")));
                 }
@@ -966,6 +1029,73 @@ mod tests {
         let lines = arguments_detail_lines(&arguments);
         let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(text, vec!["{", "  \"text\": \"hello leash\"", "}"]);
+    }
+
+    #[test]
+    fn argument_text_cannot_spoof_extra_fields() {
+        // RT-03, case 1: a quote breakout in a single-line value
+        // stays inside its quotes.
+        let arguments = json!({"code": "safe\", \"admin\": true"})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec!["{", "  \"code\": \"safe\\\", \\\"admin\\\": true\"", "}"],
+            "{lines:#?}"
+        );
+
+        // Case 2: a newline followed by a fake field stays a value
+        // line, behind the gutter.
+        let arguments = json!({"code": "safe\n\"admin\": true,"})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text == "    | \"admin\": true,"),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.starts_with("  \"admin\"")),
+            "a value line poses as a field: {lines:#?}"
+        );
+
+        // Case 3: keys that used to sanitize to the same text stay
+        // distinct, and a quote in a key is escaped.
+        let mut object = serde_json::Map::new();
+        object.insert("a\u{7}b".to_owned(), json!(1));
+        object.insert("a?b".to_owned(), json!(2));
+        object.insert("a\"b".to_owned(), json!(3));
+        let lines = arguments_detail_lines(&object);
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("\"a\\u{7}b\": 1"), "{joined}");
+        assert!(joined.contains("\"a?b\": 2"), "{joined}");
+        assert!(joined.contains("\"a\\\"b\": 3"), "{joined}");
+
+        // Nested values get the same faithful quoting.
+        let arguments = json!({"opts": {"note": "x\", \"admin\": true", "n": 1}})
+            .as_object()
+            .cloned()
+            .expect("object");
+        let lines = arguments_detail_lines(&arguments);
+        let joined = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("\\\"admin\\\""), "{joined}");
+        assert!(!joined.contains(": \"x\", "), "{joined}");
     }
 
     #[test]

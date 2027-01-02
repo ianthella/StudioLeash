@@ -52,11 +52,26 @@ pub fn new_tunnel_handle() -> TunnelHandle {
     Arc::new(RwLock::new(TunnelStatus::off()))
 }
 
-pub fn app_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("STUDIOLEASH_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+/// The test data-directory override. Read only in debug builds, so a
+/// release build always uses the real data folder and cannot be
+/// pointed at a folder of a launcher's choosing (RT-01).
+fn env_data_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("STUDIOLEASH_DATA_DIR") {
+            Ok(dir) if !dir.trim().is_empty() => Some(PathBuf::from(dir)),
+            _ => None,
         }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = env_data_dir() {
+        return dir;
     }
     #[cfg(windows)]
     {
@@ -153,9 +168,19 @@ fn usual_install_dirs() -> Vec<PathBuf> {
 
 /// A PATH directory is searched only when it is absolute and is not
 /// the current folder. Either case would otherwise resolve against
-/// the current folder, which is never searched.
+/// the current folder, which is never searched. The comparison is
+/// canonicalized where possible (RT-08), so a symlink or a different
+/// spelling of the current folder ("./", "C:\\work\\..\\work") cannot
+/// sneak the current folder back into the search. A directory that
+/// cannot be canonicalized (it does not exist) falls back to the
+/// lexical comparison.
 fn path_dir_allowed(dir: &Path, current: &Path) -> bool {
-    dir.is_absolute() && dir != current
+    if !dir.is_absolute() {
+        return false;
+    }
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(dir) != canonical(current)
 }
 
 /// Every cloudflared candidate in search order: an explicit command,
@@ -339,19 +364,44 @@ pub fn probe_public_url(url: &str) -> bool {
     response_is_ours(status, www_authenticate.as_deref(), &body)
 }
 
+/// How long `cloudflared --version` may run before it is killed.
+pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Run `path --version` with a timeout. Returns the version text.
 pub fn verify_cloudflared(path: &Path) -> Result<String, String> {
-    let path_owned = path.to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = std::process::Command::new(&path_owned)
-            .arg("--version")
-            .output();
-        let _ = tx.send(result);
-    });
-    let output = rx
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "cloudflared --version timed out".to_owned())?
+    verify_cloudflared_with_timeout(path, VERIFY_TIMEOUT)
+}
+
+/// Run `path --version`, killing the child when the timeout passes
+/// (RT-16). A hung candidate must not outlive its probe: the child
+/// is killed and reaped, never left running behind a timed-out recv.
+fn verify_cloudflared_with_timeout(path: &Path, timeout: Duration) -> Result<String, String> {
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not run cloudflared: {err}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("cloudflared --version timed out".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(format!("could not run cloudflared: {err}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
         .map_err(|err| format!("could not run cloudflared: {err}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -368,38 +418,132 @@ pub fn verify_cloudflared(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Extract a quick tunnel URL from a cloudflared output line.
+/// End of a URL token inside a log line: whitespace or a delimiter
+/// that can never be part of the URL cloudflared prints.
+fn url_token_end(token: &str) -> usize {
+    token
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | '|' | '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}'
+                )
+        })
+        .unwrap_or(token.len())
+}
+
+/// The host part of a URL token, without path, query, or fragment.
+fn url_host(token: &str) -> Option<&str> {
+    let after_scheme = token
+        .strip_prefix("https://")
+        .or_else(|| token.strip_prefix("http://"))?;
+    let end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    Some(&after_scheme[..end])
+}
+
+/// True when the host is a quick tunnel host: a non-empty label in
+/// front of `.trycloudflare.com`, with hostname characters only.
+fn is_trycloudflare_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let Some(label) = lower.strip_suffix(".trycloudflare.com") else {
+        return false;
+    };
+    !label.is_empty()
+        && !label.starts_with('.')
+        && !label.ends_with('.')
+        && !label.contains("..")
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+/// Extract a quick tunnel URL from a cloudflared output line. A
+/// trailing path, query, or fragment still counts (RT-09): the
+/// tunnel URL is the origin. Sentence punctuation after the URL is
+/// not part of it.
 pub fn parse_tunnel_url(line: &str) -> Option<String> {
-    let start = line.find("https://")?;
-    let rest = &line[start..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == ')' || c == '|' || c == '"' || c == '\'')
-        .unwrap_or(rest.len());
-    let candidate = &rest[..end];
-    let host = candidate.strip_prefix("https://")?;
-    if host.ends_with(".trycloudflare.com") && !host.contains('/') {
-        Some(candidate.to_owned())
+    let mut search_from = 0;
+    while let Some(start) = line[search_from..].find("https://") {
+        let start = search_from + start;
+        let token = &line[start..];
+        let token = &token[..url_token_end(token)];
+        let host = url_host(token).unwrap_or_default();
+        // One trailing dot is sentence punctuation (or a root FQDN
+        // dot), not part of the tunnel host.
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if is_trycloudflare_host(host) {
+            return Some(format!("https://{host}"));
+        }
+        search_from = start + "https://".len();
+    }
+    None
+}
+
+/// Replace every URL in a line so no URL ever reaches the screen or
+/// the saved log (RT-09). A tunnel URL is named as such; any other
+/// URL is hidden generically.
+pub fn sanitize_tunnel_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let https_at = rest.find("https://");
+        let http_at = rest.find("http://");
+        let start = match (https_at, http_at) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let token = &rest[start..];
+        let token = &token[..url_token_end(token)];
+        // Sentence punctuation a token can end with is not part of
+        // the URL. Keep it outside the hidden span.
+        let trimmed_len = token.trim_end_matches(['.', ',', ';', ':']).len();
+        let (url_token, tail) = token.split_at(trimmed_len);
+        out.push_str(&rest[..start]);
+        let hidden = match url_host(url_token) {
+            Some(host) if is_trycloudflare_host(host) => "[tunnel URL hidden]",
+            _ => "[URL hidden]",
+        };
+        out.push_str(hidden);
+        out.push_str(tail);
+        rest = &rest[start + token.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pick the Windows amd64 asset URL from a GitHub release JSON body.
+pub fn select_windows_asset(release_json: &serde_json::Value) -> Option<String> {
+    select_windows_asset_with_digest(release_json).map(|(url, _)| url)
+}
+
+/// The expected SHA-256 hex digest for the Windows asset, parsed
+/// from the asset's GitHub `digest` field ("sha256:<hex>"). Anything
+/// else (missing, wrong algorithm, wrong length, non-hex) is None,
+/// and the install refuses to proceed without a match (RT-08).
+fn asset_digest_hex(asset: &serde_json::Value) -> Option<String> {
+    let digest = asset.get("digest")?.as_str()?;
+    let hex = digest.strip_prefix("sha256:")?.to_ascii_lowercase();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex)
     } else {
         None
     }
 }
 
-/// Replace any tunnel URL in a line so it never reaches the screen or log.
-pub fn sanitize_tunnel_line(line: &str) -> String {
-    if let Some(url) = parse_tunnel_url(line) {
-        line.replace(&url, "[tunnel URL hidden]")
-    } else {
-        line.to_owned()
-    }
-}
-
-/// Pick the Windows amd64 asset URL from a GitHub release JSON body.
-pub fn select_windows_asset(release_json: &serde_json::Value) -> Option<String> {
+/// Pick the Windows amd64 asset URL and its published SHA-256 digest
+/// from a GitHub release JSON body.
+pub fn select_windows_asset_with_digest(
+    release_json: &serde_json::Value,
+) -> Option<(String, Option<String>)> {
     let assets = release_json.get("assets")?.as_array()?;
     for asset in assets {
         if asset.get("name").and_then(|v| v.as_str()) == Some(CLOUDFLARED_ASSET) {
             if let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) {
-                return Some(url.to_owned());
+                return Some((url.to_owned(), asset_digest_hex(asset)));
             }
         }
     }
@@ -418,6 +562,48 @@ pub fn ensure_tls_provider() {
     });
 }
 
+/// Stream a download to `dest` while hashing it, then compare the
+/// SHA-256 with the digest GitHub published for the asset. A
+/// mismatch is an error and the caller deletes the file (RT-08).
+fn download_and_verify(
+    reader: &mut dyn std::io::Read,
+    dest: &Path,
+    expected_hex: &str,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut file =
+        std::fs::File::create(dest).map_err(|err| format!("could not write cloudflared: {err}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|err| format!("could not save cloudflared: {err}"))?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read];
+        hasher.update(chunk);
+        file.write_all(chunk)
+            .map_err(|err| format!("could not save cloudflared: {err}"))?;
+    }
+    drop(file);
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual.eq_ignore_ascii_case(expected_hex) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cloudflared download SHA-256 mismatch (expected {expected_hex}, got {actual}). \
+             Refusing to install."
+        ))
+    }
+}
+
 pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
     ensure_tls_provider();
     std::fs::create_dir_all(data_dir)
@@ -433,8 +619,14 @@ pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
         .map_err(|err| format!("could not read GitHub release: {err}"))?;
     let release: serde_json::Value = serde_json::from_str(&release_text)
         .map_err(|err| format!("could not read GitHub release: {err}"))?;
-    let asset_url = select_windows_asset(&release)
+    let (asset_url, expected_digest) = select_windows_asset_with_digest(&release)
         .ok_or_else(|| "cloudflared release has no Windows asset".to_owned())?;
+    // The download is verified against the SHA-256 digest GitHub
+    // publishes for the asset. No digest or no match means no
+    // install (RT-08): a downloaded tunnel binary is code we run.
+    let expected_digest = expected_digest.ok_or_else(|| {
+        "cloudflared release asset has no SHA-256 digest. Refusing to install.".to_owned()
+    })?;
     let dest = if cfg!(windows) {
         data_dir.join("cloudflared.exe")
     } else {
@@ -445,10 +637,17 @@ pub fn install_cloudflared(data_dir: &Path) -> Result<PathBuf, String> {
         .header("User-Agent", "StudioLeash")
         .call()
         .map_err(|err| format!("could not download cloudflared: {err}"))?;
-    let mut file = std::fs::File::create(&dest)
-        .map_err(|err| format!("could not write cloudflared: {err}"))?;
-    std::io::copy(&mut response.body_mut().as_reader(), &mut file)
-        .map_err(|err| format!("could not save cloudflared: {err}"))?;
+    let download = {
+        let mut reader = response.body_mut().as_reader();
+        download_and_verify(&mut reader, &dest, &expected_digest)
+    };
+    match download {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err);
+        }
+    }
     verify_cloudflared(&dest)?;
     save_path(data_dir, &dest);
     Ok(dest)
@@ -525,6 +724,12 @@ pub async fn run_tunnel_supervisor(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            // Own process group, so kill_child can signal the whole
+            // group (RT-16).
+            command.process_group(0);
+        }
         #[cfg(windows)]
         {
             #[allow(unused_imports)] // creation_flags is inherent on new rustc
@@ -595,8 +800,7 @@ pub async fn run_tunnel_supervisor(
                 biased;
                 changed = shutdown.changed() => {
                     if changed.is_ok() && *shutdown.borrow() {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                                                kill_child(&mut child).await;
                         return;
                     }
                 }
@@ -650,8 +854,7 @@ pub async fn run_tunnel_supervisor(
                         None => {
                             // Both output pipes closed, so the child is
                             // gone or going. Stop it and restart below.
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                                                        kill_child(&mut child).await;
                             break;
                         }
                     }
@@ -683,8 +886,7 @@ pub async fn run_tunnel_supervisor(
                                 );
                             }
                             let _ = log.send(detail).await;
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                                                        kill_child(&mut child).await;
                             break;
                         } else if !reachable {
                             let _ = log
@@ -714,6 +916,21 @@ pub async fn run_tunnel_supervisor(
     }
 }
 
+/// Kill the tunnel child and wait for it. On Unix the child runs in
+/// its own process group (see the spawn site), so the whole group is
+/// signalled and no helper the child started is left behind (RT-16).
+/// On Windows the app job closes over the process tree at exit.
+async fn kill_child(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn wait_shutdown_or_delay(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     delay: Duration,
@@ -740,7 +957,27 @@ mod tests {
         );
         assert_eq!(parse_tunnel_url("https://example.com"), None);
         assert_eq!(parse_tunnel_url("no url here"), None);
-        assert_eq!(parse_tunnel_url("https://a.trycloudflare.com/path"), None);
+        // RT-09: a trailing path, query, or sentence dot still gives
+        // the tunnel origin. Before the fix these returned None and
+        // the line was logged with the URL visible.
+        assert_eq!(
+            parse_tunnel_url("https://a.trycloudflare.com/path"),
+            Some("https://a.trycloudflare.com".to_owned())
+        );
+        assert_eq!(
+            parse_tunnel_url("go to https://a.trycloudflare.com/?x=1 now"),
+            Some("https://a.trycloudflare.com".to_owned())
+        );
+        assert_eq!(
+            parse_tunnel_url("Tunnel at https://a.trycloudflare.com."),
+            Some("https://a.trycloudflare.com".to_owned())
+        );
+        assert_eq!(
+            parse_tunnel_url("see https://example.com then https://b.trycloudflare.com"),
+            Some("https://b.trycloudflare.com".to_owned())
+        );
+        assert_eq!(parse_tunnel_url("https://trycloudflare.com"), None);
+        assert_eq!(parse_tunnel_url("https://.trycloudflare.com"), None);
     }
 
     #[test]
@@ -750,6 +987,19 @@ mod tests {
         assert!(!clean.contains("trycloudflare.com"), "{clean}");
         assert!(clean.contains("[tunnel URL hidden]"), "{clean}");
         assert_eq!(sanitize_tunnel_line("plain line"), "plain line");
+        // RT-09: every URL form is hidden, tunnel or not, with or
+        // without a path.
+        let clean = sanitize_tunnel_line("open https://a.trycloudflare.com/path?x=1 please");
+        assert!(!clean.contains("trycloudflare"), "{clean}");
+        let clean = sanitize_tunnel_line(
+            "docs at https://example.com/page, tunnel https://a.trycloudflare.com",
+        );
+        assert!(!clean.contains("example.com"), "{clean}");
+        assert!(!clean.contains("trycloudflare"), "{clean}");
+        assert!(clean.contains("[URL hidden]"), "{clean}");
+        assert!(clean.contains("[tunnel URL hidden]"), "{clean}");
+        let clean = sanitize_tunnel_line("local http://127.0.0.1:8080/mcp here");
+        assert!(!clean.contains("127.0.0.1"), "{clean}");
     }
 
     #[test]
@@ -768,6 +1018,127 @@ mod tests {
             select_windows_asset(&serde_json::json!({"assets": []})),
             None
         );
+    }
+
+    #[test]
+    fn asset_digest_must_be_a_sha256_hex_digest() {
+        // RT-08. The digest GitHub publishes for the current
+        // cloudflared Windows asset, as fetched for phase 7.
+        let asset = |digest: &str| {
+            serde_json::json!({
+                "name": CLOUDFLARED_ASSET,
+                "browser_download_url": "https://example.com/cf.exe",
+                "digest": digest,
+            })
+        };
+        assert_eq!(
+            asset_digest_hex(&asset(
+                "sha256:6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
+            )),
+            Some("6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264".to_owned())
+        );
+        // Uppercase hex is the same digest.
+        assert!(asset_digest_hex(&asset(
+            "sha256:6957105ACAF646BD45A85F651057BDE93738A7124DC41D6324F8ABFE530A7264"
+        ))
+        .is_some());
+        // Anything else must not be trusted as a digest.
+        for bad in [
+            "",
+            "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+            "sha256:abc",
+            "sha256:zzzz105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+            "md5:6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264",
+        ] {
+            assert_eq!(asset_digest_hex(&asset(bad)), None, "{bad}");
+        }
+        let no_digest = serde_json::json!({
+            "name": CLOUDFLARED_ASSET,
+            "browser_download_url": "https://example.com/cf.exe",
+        });
+        assert_eq!(asset_digest_hex(&no_digest), None);
+        // The selector hands back url plus digest together; a
+        // url-only asset yields None for the digest, which install
+        // treats as refuse.
+        let release = serde_json::json!({"assets": [no_digest]});
+        assert_eq!(
+            select_windows_asset_with_digest(&release),
+            Some(("https://example.com/cf.exe".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn a_download_whose_hash_mismatches_is_refused() {
+        // RT-08, without the network: feed download_and_verify a
+        // canned body. sha256("abc") is a known vector.
+        let dir =
+            std::env::temp_dir().join(format!("studioleash-tunnel-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dest = dir.join("cloudflared");
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut source: &[u8] = b"abc";
+        assert!(download_and_verify(&mut source, &dest, good).is_ok());
+        assert_eq!(std::fs::read(&dest).expect("dest"), b"abc");
+
+        let mut source: &[u8] = b"abc";
+        let err = download_and_verify(&mut source, &dest, &"0".repeat(64))
+            .expect_err("mismatch must fail");
+        assert!(err.contains("mismatch"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_version_child_is_killed_on_timeout() {
+        // RT-16: the probe returns at its deadline and the child is
+        // gone, not left running behind the timeout.
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("studioleash-tunnel-hung-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("pid");
+        let script = dir.join("fake-cloudflared");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_file.display()),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let started = std::time::Instant::now();
+        let err = verify_cloudflared_with_timeout(&script, Duration::from_millis(300))
+            .expect_err("hung child must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "probe must return at its deadline, took {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pid_file).expect("pid file");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(!alive, "hung child {pid} must be dead after the timeout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_the_current_dir_is_not_an_allowed_path_dir() {
+        // RT-08: canonicalization sees through the symlink.
+        let dir =
+            std::env::temp_dir().join(format!("studioleash-tunnel-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let current = dir.join("real");
+        std::fs::create_dir_all(&current).expect("mkdir");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&current, &link).expect("symlink");
+        assert!(!path_dir_allowed(&link, &current));
+        assert!(path_dir_allowed(&dir, &current));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -883,6 +1254,19 @@ mod tests {
         assert!(!path_dir_allowed(&current, &current));
         assert!(!path_dir_allowed(Path::new("relative"), &current));
         assert!(!path_dir_allowed(Path::new("."), &current));
+    }
+
+    #[test]
+    fn the_data_dir_env_var_is_read_only_in_debug_builds() {
+        // RT-01, the sibling of STUDIOLEASH_INSTANCE_NAME.
+        std::env::set_var("STUDIOLEASH_DATA_DIR", "some-test-dir");
+        let got = env_data_dir();
+        std::env::remove_var("STUDIOLEASH_DATA_DIR");
+        if cfg!(debug_assertions) {
+            assert_eq!(got, Some(PathBuf::from("some-test-dir")));
+        } else {
+            assert_eq!(got, None, "release builds must ignore it");
+        }
     }
 
     #[test]

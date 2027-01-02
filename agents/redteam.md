@@ -55,6 +55,135 @@ notification, method, or protocol trick got a call executed without
 its rule or an approval. The serious items are local-process and
 display-integrity problems.
 
+## Phase 7 fix status
+
+Phase 7 (blue team) fixed RT-01 to RT-17. RT-18 is intended
+behaviour and was left alone, per the owner. Each fix has a test
+that fails without it; test names are below. Two findings carry an
+honest remainder, noted in their lines.
+
+- RT-01 Fixed. `STUDIOLEASH_INSTANCE_NAME` and
+  `STUDIOLEASH_DATA_DIR` are read only in debug builds, so a
+  release build cannot be pointed at a second instance or a
+  chosen data folder. Tests: `the_test_env_var_is_read_only_in_debug_builds`
+  (instance), `the_data_dir_env_var_is_read_only_in_debug_builds`.
+- RT-02 Fixed. The saved-log redactor now hides the exact join and
+  session keys wherever they appear (JSON, headers, query strings,
+  bare), any `http://` or `https://` URL anywhere in a line, bare
+  trycloudflare hosts, and any hex run of 32 or more characters
+  whole. Tests: `a_session_key_in_embedded_forms_is_removed`,
+  `a_local_url_in_embedded_form_is_removed`.
+- RT-03 Fixed. Approval and log-detail views escape names and
+  argument text faithfully (`\u{...}` encoding, JSON-quoted keys
+  and single-line values, a `| ` gutter for multi-line values), so
+  the name shown is the name that runs and arguments cannot spoof
+  extra fields. Permissions rows and log lines show the same
+  escaped names. Tests: `argument_text_cannot_spoof_extra_fields`,
+  `escaping_keeps_names_distinct`, approval display test.
+- RT-04 Fixed per owner decision. A timed-out call answers at
+  once, but the one-call gate stays held until Studio actually
+  answers; the Session tab shows the call as still running, and
+  Reconnect Studio (button, `R` key, or the console `reconnect`
+  command) closes the Studio connection to release the gate. The
+  timeout message says all of this. Tests:
+  `hung_tool_call_times_out_and_holds_the_gate_until_reconnect`,
+  `call_activity_tracks_one_call_at_a_time`.
+- RT-05 Fixed per owner decision. Admission has a session
+  generation that a kick bumps. A running call watches it: a kick
+  ends the answer at once with no Studio result, the call keeps
+  the gate until Studio finishes, the Session tab shows it as
+  still running, and its late record says the result was not sent
+  to the kicked agent. Tests:
+  `kick_during_a_running_call_sends_no_result_and_keeps_the_gate`,
+  `kick_moves_the_generation_and_notifies_watchers`.
+- RT-06 Fixed. Studio stderr is piped and drained into the log
+  line by line, sanitized and capped, instead of being inherited
+  by our console. Studio's server name and protocol text and
+  spawn errors are sanitized before logging; upstream call errors
+  are logged in debug-escaped form. Test: `stderr_lines_are_sanitized_and_cut`.
+- RT-07 Fixed. The missed invisible and bidirectional ranges are
+  now treated as unsafe by the sanitizer and rejected in agent
+  names. Tests: `missed_invisible_and_bidi_characters_become_visible`,
+  `agent_names_with_the_missed_characters_are_rejected`.
+- RT-08 Fixed for downloads, per owner decision. Installing
+  cloudflared verifies the downloaded bytes against the SHA-256
+  digest GitHub publishes for the release asset and refuses to
+  install on a missing digest or a mismatch. PATH directory
+  checks are canonicalized, so symlinks and alternate spellings
+  of the current folder no longer pass. Tests:
+  `asset_digest_must_be_a_sha256_hex_digest`,
+  `a_download_whose_hash_mismatches_is_refused`,
+  `a_symlink_to_the_current_dir_is_not_an_allowed_path_dir`.
+  Remainder, by design: a cloudflared the user locates by hand or
+  that is already on PATH is still trusted after a `--version`
+  check. There is no published digest to check such a binary
+  against, and the owner chose the digest check for the download
+  path.
+- RT-09 Fixed. Tunnel URL parsing takes the origin from forms
+  with a trailing path, query, fragment, or sentence dot, and the
+  line sanitizer hides every URL (tunnel or not, http or https).
+  Tests: `parses_trycloudflare_url`, `sanitize_hides_url`.
+- RT-10 Fixed. A rules file with no `version` field is corrupt
+  and every rule falls back to Ask. Test:
+  `a_rules_file_with_no_version_is_corrupt`.
+- RT-11 Fixed. Tool names are stored exactly as Studio sent them,
+  so rules key on the raw name; names longer than 256 characters
+  are never persisted and cannot brick the file, and registration
+  stops at the entry cap. Tests:
+  `a_hostile_tool_name_keeps_its_own_raw_rule`,
+  `an_overlong_tool_name_cannot_brick_the_file`.
+- RT-12 Fixed. Registration deadlines run from the request start,
+  body included, so a slow-dripped body cannot stretch the wait.
+  Repeated wrong join keys slow the reply down (after 3 failures,
+  doubling to a 2 second cap; a correct key resets). Repeated
+  denials or timeouts in a 10 second window put registration on a
+  3 second cooldown. A name equal to the join key is refused.
+  Tests: `failed_join_keys_slow_down_and_a_good_key_resets`,
+  `repeated_denials_put_registration_on_cooldown`,
+  `a_slow_request_deadline_starts_at_request_start`,
+  `a_name_equal_to_the_join_key_is_recognised`. Remainder: after
+  presenting the correct key, replies still distinguish closed,
+  pending, and cooldown states. That is usable feedback for an
+  honest agent and is now behind the delay and cooldown; someone
+  without the key gets one uniform slowed 401.
+- RT-13 Fixed. Release parsing requires boolean `draft` and
+  `prerelease` fields, rejects tags with build metadata, pins
+  asset URLs to the exact published shape for the release tag and
+  asset name, and reads only the named checksum line. Tests:
+  `a_release_missing_draft_or_prerelease_fields_is_refused`,
+  `a_tag_with_build_metadata_is_refused`,
+  `asset_urls_must_match_the_exact_published_shape`,
+  `a_bare_hash_line_never_wins_over_the_named_line`.
+- RT-14 Fixed. Atomic writes (rules, settings, updater staging)
+  go through a uniquely named `create_new` staging file, so a
+  planted symlink at a predictable temp name is not written
+  through. Tests: `a_planted_symlink_at_the_temp_name_is_not_written_through`,
+  `staging_does_not_write_through_a_planted_symlink`.
+- RT-15 Fixed. In console mode a Ctrl-C flips the shared shutdown
+  flag directly, beside the server's own graceful shutdown, and
+  the approval echo task now exits on shutdown instead of being
+  aborted after a 5 second wait. All console tasks select on the
+  shutdown flag, so shutdown no longer runs tasks one after
+  another.
+- RT-16 Fixed. A hung `cloudflared --version` child is killed and
+  reaped at its deadline instead of being leaked behind a timed
+  out recv. The tunnel supervisor runs cloudflared in its own
+  process group on Unix and signals the group; on Windows the job
+  object covers the tree. Test (Unix):
+  `a_hung_version_child_is_killed_on_timeout`. The Windows job
+  path remains code-read only (see the untested list in
+  `agents/handoff.md`).
+- RT-17 Fixed. An update wait pid is honoured only beside the
+  `.old` file a swap leaves, and `.old` cleanup runs only after
+  this launch holds the one-instance lock, so a rejected
+  duplicate launch deletes nothing. Test:
+  `a_wait_pid_is_honoured_only_beside_a_swapped_old_exe`.
+- RT-18 Intended. Left alone, per the owner.
+
+Also from the owner, outside the findings: Ask Timeout changes
+in Settings now apply to the next call immediately instead of at
+the next start. Test: `a_live_ask_timeout_change_applies_at_once`.
+
 ## Findings
 
 ### RT-01 High (local process required): test instance-name env var defeats the one-instance lock in shipped code

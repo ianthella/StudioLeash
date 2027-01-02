@@ -14,9 +14,13 @@ const REDACTED_KEY: &str = "[key removed]";
 const REDACTED_URL: &str = "[url removed]";
 
 /// Remove secrets from one line. `secrets` are exact values to hide
-/// (the join key, for one). Any 64-character hex run is a key in
-/// StudioLeash's format and is hidden too. Any URL, and any host under
-/// trycloudflare.com, is hidden, which covers the tunnel URL.
+/// (the join and session keys). On top of exact values, everything
+/// below is found anywhere in the line, not only in a token of its
+/// own (RT-02): a long hex run is a key in StudioLeash's format, and
+/// half a key is enough for a reader to join up, so runs of 32 or
+/// more hex characters are hidden; any `http` or `https` URL is
+/// hidden, and so is any host under trycloudflare.com, which covers
+/// the tunnel URL in whatever shape a line carries it.
 pub fn redact(line: &str, secrets: &[String]) -> String {
     let mut text = line.to_owned();
     for secret in secrets {
@@ -24,57 +28,113 @@ pub fn redact(line: &str, secrets: &[String]) -> String {
             text = text.replace(secret.as_str(), REDACTED_KEY);
         }
     }
+    let text = redact_urls(&text);
+    let text = redact_trycloudflare_hosts(&text);
+    redact_hex_runs(&text)
+}
+
+/// Hide every `http://` or `https://` URL, wherever it starts in the
+/// line (`url=http://...` included). A URL ends at whitespace or a
+/// quote or bracket that opens a quoted span, and trailing sentence
+/// punctuation after it is kept outside the redaction.
+fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for token in split_keep_separators(&text) {
-        out.push_str(&redact_token(token));
+    let mut rest = text;
+    loop {
+        let start = [rest.find("http://"), rest.find("https://")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(start) = start else {
+            out.push_str(rest);
+            return out;
+        };
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>')
+            .unwrap_or(tail.len());
+        let span = &tail[..end];
+        let url_len = span
+            .trim_end_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+            })
+            .len();
+        out.push_str(&rest[..start]);
+        out.push_str(REDACTED_URL);
+        out.push_str(&span[url_len..]);
+        rest = &tail[end..];
+    }
+}
+
+/// Hide any remaining bare host under trycloudflare.com, with a path
+/// or query if one follows it in the same run of characters.
+fn redact_trycloudflare_hosts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(at) = rest.find(".trycloudflare.com") else {
+            out.push_str(rest);
+            return out;
+        };
+        // The host starts after the last character that cannot be in
+        // one before the suffix.
+        let host_start = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let after = &rest[at..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c == '"'
+                    || c == '\''
+                    || c == '<'
+                    || c == '>'
+                    || c == ')'
+                    || c == ']'
+                    || c == '}'
+            })
+            .unwrap_or(after.len());
+        let span = &after[..end];
+        let host_len = span.trim_end_matches(['.', ',', ';', ':', '!', '?']).len();
+        out.push_str(&rest[..host_start]);
+        out.push_str(REDACTED_URL);
+        out.push_str(&span[host_len..]);
+        rest = &after[end..];
+    }
+}
+
+/// Hide every run of at least 32 hex characters, wherever it sits:
+/// inside `key=<value>`, between other letters, or quoted. A run
+/// longer than a key is hidden whole, and a key split in half by a
+/// space leaves two runs of that size, both hidden.
+fn redact_hex_runs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run_start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_ascii_hexdigit() {
+            if run_start.is_none() {
+                run_start = Some(index);
+            }
+            continue;
+        }
+        if let Some(start) = run_start.take() {
+            push_run(&mut out, &text[start..index]);
+        }
+        out.push(ch);
+    }
+    if let Some(start) = run_start {
+        push_run(&mut out, &text[start..]);
     }
     out
 }
 
-/// Split into alternating words and separators, keeping separators, so
-/// the output has the same spacing as the input.
-fn split_keep_separators(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_word: Option<bool> = None;
-    for (index, ch) in text.char_indices() {
-        let word = !ch.is_whitespace();
-        match in_word {
-            None => in_word = Some(word),
-            Some(current) if current != word => {
-                parts.push(&text[start..index]);
-                start = index;
-                in_word = Some(word);
-            }
-            Some(_) => {}
-        }
-    }
-    if start < text.len() {
-        parts.push(&text[start..]);
-    }
-    parts
-}
-
-fn redact_token(token: &str) -> String {
-    if token.chars().all(char::is_whitespace) {
-        return token.to_owned();
-    }
-    // Peel punctuation off both ends so `"https://x"` still matches.
-    let trimmed_start = token.trim_start_matches(|ch: char| !ch.is_alphanumeric());
-    let lead = &token[..token.len() - trimmed_start.len()];
-    let core = trimmed_start.trim_end_matches(|ch: char| !ch.is_alphanumeric());
-    let tail = &trimmed_start[core.len()..];
-    let replacement = if core.starts_with("http://")
-        || core.starts_with("https://")
-        || core.contains("trycloudflare.com")
-    {
-        REDACTED_URL.to_owned()
-    } else if core.len() == 64 && core.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        REDACTED_KEY.to_owned()
+fn push_run(out: &mut String, run: &str) {
+    if run.len() >= 32 {
+        out.push_str(REDACTED_KEY);
     } else {
-        core.to_owned()
-    };
-    format!("{lead}{replacement}{tail}")
+        out.push_str(run);
+    }
 }
 
 /// Appends redacted lines to the log file in the data folder.
@@ -157,6 +217,59 @@ mod tests {
     #[test]
     fn a_short_hex_word_is_not_a_key() {
         assert_eq!(redact("deadbeef cafe", &[]), "deadbeef cafe");
+    }
+
+    #[test]
+    fn a_session_key_in_embedded_forms_is_removed() {
+        // RT-02: the key used to survive whenever it was not a token
+        // of its own. Every form the red team printed must go.
+        let session = "a".repeat(64);
+        for line in [
+            format!("key={session}"),
+            format!("x{session}y"),
+            format!("{session}x"),
+            format!("\"session_key\":\"{session}\""),
+            format!("Bearer{session}"),
+            format!("key:{session}"),
+            format!("{}b", "a".repeat(65)),
+            format!("Approved \"x{session}y\". It runs now."),
+        ] {
+            let clean = redact(&line, &[]);
+            assert!(!clean.contains(&session), "{line:?} -> {clean:?}");
+            assert!(
+                !clean.contains(&"a".repeat(32)),
+                "half the key survived: {line:?} -> {clean:?}"
+            );
+        }
+        // A key split in half with a separator leaves two halves a
+        // reader could join, so both halves go too.
+        let half = "b".repeat(32);
+        for line in [
+            format!("{half} {half}"),
+            format!("{half}?{half}"),
+            format!("{half}\n{half}"),
+        ] {
+            let clean = redact(&line, &[]);
+            assert!(!clean.contains(&half), "{line:?} -> {clean:?}");
+        }
+    }
+
+    #[test]
+    fn a_local_url_in_embedded_form_is_removed() {
+        // RT-02: the URL does not have to start its token.
+        for line in [
+            "url=http://127.0.0.1:9999/mcp".to_owned(),
+            "see url=https://quiet-owl-1.trycloudflare.com/mcp?x=1 end".to_owned(),
+            "bare quiet-owl-1.trycloudflare.com/path here".to_owned(),
+        ] {
+            let clean = redact(&line, &[]);
+            assert!(!clean.contains("127.0.0.1"), "{line:?} -> {clean:?}");
+            assert!(!clean.contains("trycloudflare"), "{line:?} -> {clean:?}");
+            assert!(!clean.contains("quiet-owl"), "{line:?} -> {clean:?}");
+        }
+        // Text around the URL keeps its shape.
+        let clean = redact("url=http://127.0.0.1:9999/mcp ok", &[]);
+        assert_eq!(clean, "url=[url removed] ok");
     }
 
     #[test]

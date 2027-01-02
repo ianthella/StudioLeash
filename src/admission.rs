@@ -14,10 +14,25 @@ use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::middleware::Next;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Longest agent name accepted at registration, in characters.
 pub const MAX_AGENT_NAME_CHARS: usize = 64;
+
+/// Recent denials needed before a new registration is cooled down
+/// (RT-12). One denial stays free to retry at once, so an honest
+/// mistake costs nothing; repeated denials in the window below put
+/// a pause between attempts.
+pub const DENIES_BEFORE_COOLDOWN: usize = 2;
+/// How long denials stay in the window counted above.
+pub const DENY_WINDOW: Duration = Duration::from_secs(10);
+/// How long registration pauses once the window fills.
+pub const DENY_COOLDOWN: Duration = Duration::from_secs(3);
+/// Consecutive failed join-key attempts before replies start to
+/// slow down (RT-12).
+pub const FAILURES_BEFORE_DELAY: u32 = 3;
+/// Longest delay a failed registration reply is held for.
+pub const MAX_FAILURE_DELAY: Duration = Duration::from_secs(2);
 
 /// A key generated at launch or on kick. The inner value is never logged.
 #[derive(Clone)]
@@ -138,6 +153,13 @@ pub enum BeginOutcome {
     Closed,
     /// Another registration is already waiting. Only one may pend.
     AlreadyPending,
+    /// The request started so long ago (a slow-dripped body) that its
+    /// registration deadline already passed before it could pend.
+    Expired,
+    /// Repeated recent denials put new registrations on a short
+    /// cooldown, so a denied agent cannot spam the popup (RT-12).
+    /// Carries the time left.
+    Cooldown(Duration),
 }
 
 /// Result of an accept or deny decision, for the caller's log line.
@@ -171,7 +193,33 @@ fn expire_overdue(inner: &mut Inner) {
     let overdue = matches!(&inner.pending, Some(pending) if pending.deadline <= Instant::now());
     if overdue {
         let _ = inner.pending.take();
+        record_denial(inner, Instant::now());
     }
+}
+
+/// Note a denial or a timed-out registration for the cooldown
+/// window (RT-12). Old denials outside the window drop off.
+fn record_denial(inner: &mut Inner, at: Instant) {
+    let cutoff = at.checked_sub(DENY_WINDOW);
+    inner
+        .denials
+        .retain(|denied_at| cutoff.is_none_or(|cutoff| *denied_at >= cutoff));
+    inner.denials.push_back(at);
+    if inner.denials.len() > 16 {
+        inner.denials.pop_front();
+    }
+}
+
+/// How long begin_register must wait out a cooldown, if one applies
+/// at `now`.
+fn cooldown_remaining(inner: &Inner, now: Instant) -> Duration {
+    if inner.denials.len() < DENIES_BEFORE_COOLDOWN {
+        return Duration::ZERO;
+    }
+    let Some(last) = inner.denials.back() else {
+        return Duration::ZERO;
+    };
+    DENY_COOLDOWN.saturating_sub(now.saturating_duration_since(*last))
 }
 
 struct Inner {
@@ -180,15 +228,26 @@ struct Inner {
     agent_name: Option<String>,
     pending: Option<Pending>,
     next_pending_id: u64,
+    /// Session epoch. Bumped by every kick, so a call that started
+    /// under an earlier epoch belongs to a kicked agent (RT-05).
+    generation: u64,
+    /// Consecutive attempts with a wrong join key (RT-12).
+    failed_attempts: u32,
+    /// Recent denials and timed-out registrations, oldest first.
+    denials: std::collections::VecDeque<Instant>,
 }
 
 pub struct Admission {
     inner: Mutex<Inner>,
     register_timeout: Duration,
+    /// Sent on every kick, with the new generation. A running call
+    /// watches this so a kick ends its answer at once (RT-05).
+    kick_tx: watch::Sender<u64>,
 }
 
 impl Admission {
     pub fn new(register_timeout: Duration) -> Result<Self, AdmissionError> {
+        let (kick_tx, _kick_rx) = watch::channel(0);
         Ok(Self {
             inner: Mutex::new(Inner {
                 join_key: Some(Key::generate()?),
@@ -196,8 +255,12 @@ impl Admission {
                 agent_name: None,
                 pending: None,
                 next_pending_id: 1,
+                generation: 0,
+                failed_attempts: 0,
+                denials: std::collections::VecDeque::new(),
             }),
             register_timeout,
+            kick_tx,
         })
     }
 
@@ -211,6 +274,57 @@ impl Admission {
     pub fn join_key_str(&self) -> Option<String> {
         let inner = self.lock();
         inner.join_key.as_ref().map(|key| key.as_str().to_owned())
+    }
+
+    /// The current session key, for the saved log redactor only
+    /// (RT-02). It is handed to the redactor as an exact secret to
+    /// hide; it is never logged or shown anywhere else.
+    pub fn session_key_str(&self) -> Option<String> {
+        let inner = self.lock();
+        inner
+            .session_key
+            .as_ref()
+            .map(|key| key.as_str().to_owned())
+    }
+
+    /// The current session epoch. A tool call captures it when it
+    /// starts; a kick moves it on (RT-05).
+    pub fn session_generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// A receiver for kick events, for a running call that must not
+    /// deliver its result to a kicked agent (RT-05).
+    pub fn kick_events(&self) -> watch::Receiver<u64> {
+        self.kick_tx.subscribe()
+    }
+
+    /// True when `name` is the join key itself. A registration with
+    /// that name only puts the key on the operator's screen (RT-12).
+    pub fn name_is_join_key(&self, name: &str) -> bool {
+        let inner = self.lock();
+        inner
+            .join_key
+            .as_ref()
+            .is_some_and(|key| constant_time_eq(name.as_bytes(), key.as_str().as_bytes()))
+    }
+
+    /// How long a failed registration reply should be held, based
+    /// on consecutive wrong join keys (RT-12). The first few
+    /// failures answer at once; after that the delay doubles up to
+    /// `MAX_FAILURE_DELAY`. A correct key resets the count.
+    pub fn register_failure_delay(&self) -> Duration {
+        let inner = self.lock();
+        let failures = inner.failed_attempts;
+        if failures <= FAILURES_BEFORE_DELAY {
+            return Duration::ZERO;
+        }
+        let steps = failures - FAILURES_BEFORE_DELAY - 1;
+        let millis = 250u64
+            .checked_shl(steps)
+            .unwrap_or(u64::MAX)
+            .min(MAX_FAILURE_DELAY.as_millis() as u64);
+        Duration::from_millis(millis)
     }
 
     pub fn snapshot(&self) -> AdmissionSnapshot {
@@ -230,6 +344,20 @@ impl Admission {
     /// with the join key in constant time, then the seat state is
     /// checked, all under the same lock.
     pub fn begin_register(&self, name: &str, presented: Option<&str>) -> BeginOutcome {
+        self.begin_register_at(name, presented, Instant::now())
+    }
+
+    /// Start a pending registration for a request that began at
+    /// `started`. The deadline runs from the request start, not from
+    /// when its body finished arriving, so a slow-dripped body
+    /// cannot stretch the wait (RT-12). A request whose deadline
+    /// already passed gets `BeginOutcome::Expired` and never pends.
+    pub fn begin_register_at(
+        &self,
+        name: &str,
+        presented: Option<&str>,
+        started: Instant,
+    ) -> BeginOutcome {
         let mut inner = self.lock();
         expire_overdue(&mut inner);
         let Some(join_key) = &inner.join_key else {
@@ -239,20 +367,31 @@ impl Admission {
             .map(|token| constant_time_eq(token.as_bytes(), join_key.as_str().as_bytes()))
             .unwrap_or(false);
         if !key_ok {
+            inner.failed_attempts = inner.failed_attempts.saturating_add(1);
             return BeginOutcome::BadJoinKey;
         }
+        inner.failed_attempts = 0;
         if inner.session_key.is_some() {
             return BeginOutcome::Closed;
         }
         if inner.pending.is_some() {
             return BeginOutcome::AlreadyPending;
         }
+        let now = Instant::now();
+        let remaining = cooldown_remaining(&inner, now);
+        if !remaining.is_zero() {
+            return BeginOutcome::Cooldown(remaining);
+        }
+        let deadline = started
+            .checked_add(self.register_timeout)
+            .unwrap_or_else(|| now + Duration::from_secs(60 * 60));
+        if deadline <= now {
+            record_denial(&mut inner, now);
+            return BeginOutcome::Expired;
+        }
         let (sender, receiver) = oneshot::channel();
         let id = inner.next_pending_id;
         inner.next_pending_id = inner.next_pending_id.saturating_add(1).max(1);
-        let deadline = Instant::now()
-            .checked_add(self.register_timeout)
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60));
         inner.pending = Some(Pending {
             id,
             name: name.to_owned(),
@@ -295,6 +434,11 @@ impl Admission {
             }
         } else {
             let _ = pending.sender.send(RegisterDecision::Denied);
+            // A user denial counts toward the cooldown (RT-12). The
+            // accept-to-a-gone-request path above also answers
+            // Denied, but that is not a denial anyone chose, so it
+            // does not count.
+            record_denial(&mut inner, Instant::now());
             Some(DecisionOutcome::Denied(name))
         }
     }
@@ -308,6 +452,7 @@ impl Admission {
         let still_waiting = matches!(&inner.pending, Some(pending) if pending.id == id);
         if still_waiting {
             let _ = inner.pending.take();
+            record_denial(&mut inner, Instant::now());
         }
         still_waiting
     }
@@ -322,6 +467,14 @@ impl Admission {
         let had_session = inner.session_key.take().is_some();
         let was_pending = inner.pending.take().is_some();
         inner.join_key = Key::generate().ok();
+        inner.failed_attempts = 0;
+        // A fresh join key is a fresh seat: a cooldown earned under
+        // the old key must not follow the operator's new invite.
+        inner.denials.clear();
+        inner.generation = inner.generation.saturating_add(1);
+        let generation = inner.generation;
+        drop(inner);
+        let _ = self.kick_tx.send(generation);
         KickOutcome {
             previous_agent,
             had_session,
@@ -729,6 +882,123 @@ mod tests {
             adm.begin_register("next-agent", Some(&join)),
             BeginOutcome::Pending { .. }
         ));
+    }
+
+    #[test]
+    fn agent_names_with_the_missed_characters_are_rejected() {
+        // RT-07 names, through the same validation the register
+        // handler uses.
+        for bad in [
+            "agent\u{61c}",
+            "agent\u{e0041}",
+            "agent\u{2028}",
+            "agent\u{2029}",
+            "agent\u{ad}",
+            "agent\u{180e}",
+            "agent\u{2065}",
+            "agent\u{1d173}",
+        ] {
+            assert!(validate_agent_name(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn failed_join_keys_slow_down_and_a_good_key_resets() {
+        // RT-12.
+        let adm = admission();
+        let join = adm.join_key_str().expect("join key");
+        for attempt in 1..=3 {
+            assert!(matches!(
+                adm.begin_register("x", Some("wrong")),
+                BeginOutcome::BadJoinKey
+            ));
+            assert_eq!(
+                adm.register_failure_delay(),
+                Duration::ZERO,
+                "attempt {attempt} still answers at once"
+            );
+        }
+        adm.begin_register("x", Some("wrong"));
+        assert_eq!(adm.register_failure_delay(), Duration::from_millis(250));
+        adm.begin_register("x", Some("wrong"));
+        assert_eq!(adm.register_failure_delay(), Duration::from_millis(500));
+        for _ in 0..6 {
+            adm.begin_register("x", Some("wrong"));
+        }
+        assert_eq!(adm.register_failure_delay(), MAX_FAILURE_DELAY);
+        // A correct key resets the count.
+        assert!(matches!(
+            adm.begin_register("agent", Some(&join)),
+            BeginOutcome::Pending { .. }
+        ));
+        assert_eq!(adm.register_failure_delay(), Duration::ZERO);
+    }
+
+    #[test]
+    fn repeated_denials_put_registration_on_cooldown() {
+        // RT-12: one denial can retry at once; repeated denials in
+        // the window cannot spam the popup.
+        let adm = admission();
+        let join = adm.join_key_str().expect("join key");
+        for _ in 0..2 {
+            assert!(matches!(
+                adm.begin_register("agent", Some(&join)),
+                BeginOutcome::Pending { .. }
+            ));
+            adm.decide(false);
+        }
+        match adm.begin_register("agent", Some(&join)) {
+            BeginOutcome::Cooldown(remaining) => {
+                assert!(!remaining.is_zero() && remaining <= DENY_COOLDOWN);
+            }
+            _ => panic!("third attempt inside the window must cool down"),
+        }
+        // The name of the kicked key is a fresh seat with no cooldown.
+        adm.kick();
+        let fresh = adm.join_key_str().expect("fresh join key");
+        assert!(matches!(
+            adm.begin_register("agent", Some(&fresh)),
+            BeginOutcome::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn a_slow_request_deadline_starts_at_request_start() {
+        // RT-12: a body dripped past the timeout never pends.
+        let adm = Arc::new(Admission::new(Duration::from_millis(50)).expect("admission"));
+        let join = adm.join_key_str().expect("join key");
+        let started = Instant::now() - Duration::from_secs(1);
+        assert!(matches!(
+            adm.begin_register_at("slow", Some(&join), started),
+            BeginOutcome::Expired
+        ));
+        assert_eq!(adm.snapshot().seat, AgentSeat::Waiting);
+        // A request that started within its budget pends and its
+        // deadline is the request start plus the timeout.
+        assert!(matches!(
+            adm.begin_register_at("agent", Some(&join), Instant::now()),
+            BeginOutcome::Pending { .. }
+        ));
+    }
+
+    #[test]
+    fn a_name_equal_to_the_join_key_is_recognised() {
+        let adm = admission();
+        let join = adm.join_key_str().expect("join key");
+        assert!(adm.name_is_join_key(&join));
+        assert!(!adm.name_is_join_key("some-agent"));
+    }
+
+    #[test]
+    fn kick_moves_the_generation_and_notifies_watchers() {
+        // RT-05.
+        let adm = admission();
+        let before = adm.session_generation();
+        let mut events = adm.kick_events();
+        adm.kick();
+        assert_eq!(adm.session_generation(), before + 1);
+        assert!(events.has_changed().expect("watch state"));
+        assert_eq!(*events.borrow_and_update(), before + 1);
     }
 
     #[test]

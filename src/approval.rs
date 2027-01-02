@@ -297,7 +297,7 @@ pub fn call_window(deadline: Instant, now: Instant, tool_timeout: Duration) -> D
 pub fn denied_result(tool: &str, reason: &str) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(format!(
         "StudioLeash denied tool \"{}\": {reason} The call was not sent to Studio.",
-        markup::sanitize(tool)
+        markup::escape_display_name(tool)
     ))])
     .into()
 }
@@ -333,7 +333,10 @@ pub fn describe_request(request: &CallToolRequestParams, timeout: Duration) -> P
     PendingApproval {
         // Filled in by `begin`, when the request gets its id.
         id: 0,
-        tool: markup::sanitize(&request.name),
+        // The name shown is the name that runs, encoded faithfully
+        // (RT-03): unsafe characters become `\u{hex}` instead of
+        // `?`, so the popup cannot show one tool while another runs.
+        tool: markup::escape_display_name(&request.name),
         arguments,
         luau_lines,
         timeout_secs: timeout.as_secs(),
@@ -659,7 +662,9 @@ mod tests {
 
         let params = CallToolRequestParams::new("bad\u{7}name");
         let described = describe_request(&params, Duration::from_secs(60));
-        assert_eq!(described.tool, "bad?name");
+        // RT-03: the shown name encodes the raw name faithfully
+        // instead of replacing the BEL with `?`.
+        assert_eq!(described.tool, "bad\\u{7}name");
         assert!(described.arguments.is_empty());
     }
 

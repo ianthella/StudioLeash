@@ -1,7 +1,8 @@
 //! Studio supervisor. Keeps the shared Studio handle up to date and
-//! marks Studio down when it closes, including mid-session. Retry is
-//! manual: the user turns on Enable Studio as MCP server, then presses
-//! Retry. The app and tunnel keep running while Studio is down.
+//! marks Studio down when it closes, including mid-session. Reconnect
+//! is manual: the user turns on Enable Studio as MCP server, then
+//! presses Reconnect Studio. The app and tunnel keep running while
+//! Studio is down.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,17 +61,23 @@ pub async fn run_studio_supervisor(
             *current = StudioStatus::starting();
         }
         let _ = log.send("Studio starting.".to_owned()).await;
-        match spawn(command.clone()).await {
+        match spawn(command.clone(), log.clone()).await {
             Ok(client) => {
                 let client = Arc::new(client);
                 if let Some(info) = client.peer_info() {
+                    // Studio supplies these strings; keep them out of
+                    // the console and the saved log raw (RT-06).
                     let name = info
                         .server_info
                         .as_ref()
                         .map_or("unknown", |s| s.name.as_ref());
                     let protocol = info.protocol_version.as_str();
                     let _ = log
-                        .send(format!("Studio connected ({name}, {protocol})."))
+                        .send(format!(
+                            "Studio connected ({}, {}).",
+                            crate::markup::sanitize(name),
+                            crate::markup::sanitize(protocol)
+                        ))
                         .await;
                 } else {
                     let _ = log.send("Studio connected.".to_owned()).await;
@@ -85,7 +92,13 @@ pub async fn run_studio_supervisor(
                     current.detail = "Studio up.".to_owned();
                 }
                 // Poll for close. rmcp does not expose a cancelled future
-                // on the client token, so is_closed is the signal.
+                // on the client token, so is_closed is the signal. A
+                // retry message while Studio is up is an explicit
+                // Reconnect Studio press: close this connection at
+                // once and respawn, which is also how the user
+                // releases the one-call gate of a call Studio is still
+                // running after a timeout (RT-04).
+                let mut reconnect_now = false;
                 loop {
                     if *shutdown.borrow() {
                         client.cancellation_token().cancel();
@@ -100,6 +113,14 @@ pub async fn run_studio_supervisor(
                                 client.cancellation_token().cancel();
                                 break;
                             }
+                        }
+                        received = retry_rx.recv() => {
+                            if received.is_some() {
+                                reconnect_now = true;
+                                client.cancellation_token().cancel();
+                                break;
+                            }
+                            break;
                         }
                         _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                     }
@@ -117,9 +138,12 @@ pub async fn run_studio_supervisor(
                     *current = StudioStatus::down(detail.clone());
                 }
                 let _ = log.send(detail).await;
+                if reconnect_now {
+                    continue;
+                }
             }
             Err(err) => {
-                let detail = format!("{err}");
+                let detail = crate::markup::sanitize(&format!("{err}"));
                 {
                     let mut current = status.write().await;
                     *current = StudioStatus::down(detail.clone());
@@ -151,7 +175,7 @@ mod tests {
     #[test]
     fn down_detail_says_retry() {
         let status = StudioStatus::down(format!("Studio closed. {ENABLE_HINT}"));
-        assert!(status.detail.contains("Retry"));
+        assert!(status.detail.contains("Reconnect Studio"));
         assert!(!status.detail.to_lowercase().contains("restart"));
     }
 }

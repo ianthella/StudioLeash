@@ -865,3 +865,102 @@ rest.
   on windows-latest (fmt, clippy, tests, release build), which is
   the first compile and test of the `launch_new` console change.
   It has not been run by hand on a Windows desktop.
+
+## Phase 7: blue team fixes
+
+Owner decisions this phase, then the implementation choices that
+followed from them. RT-18 stays intended and untouched.
+
+### Owner decisions
+
+- RT-04: after a tool timeout, the one-call gate stays held until
+  Studio actually answers. The user gets a force release: the
+  Session tab button is now Reconnect Studio (was Retry Studio,
+  same `R` key), the console gains a `reconnect` command, and the
+  timeout message names the button. This reverses the phase 3 and
+  phase 5 behaviour where a timeout dropped the call future and
+  freed the gate. The reason for the change: freeing the gate let
+  the next call overlap the first inside Studio while the first
+  might still take effect, which breaks the one-call-at-a-time
+  promise in the case that matters most.
+- RT-05: a running Studio call cannot be undone. On kick, its
+  result is not sent to the kicked agent, and the app shows the
+  call is still running. This narrows the older "kick stops the
+  call" reading: kick stops delivery and future execution, not a
+  call Studio already has.
+- RT-08: verify a cloudflared download against the SHA-256 digest
+  GitHub publishes for the release asset, and refuse to install
+  without a match.
+- Ask Timeout: changes in Settings apply to the next call
+  immediately. This reverses the phase 5 "next start" behaviour.
+
+### How the fixes work
+
+- RT-04 and RT-05 share one mechanism. The one-call gate permit
+  moves into a background task that owns the upstream call, so
+  the gate is held until Studio answers even after the waiting
+  handler has answered with a timeout or a kick result. A call
+  activity record tracks the one running call for the Session
+  tab. Reconnect Studio closes the Studio connection, the
+  background call fails, and the gate frees; the supervisor then
+  respawns Studio at once (a retry message while Studio is up is
+  now a reconnect, not a no-op). Late finishes write their own
+  log record saying the result was not sent to the agent.
+- RT-05 generation watch: admission carries a session generation
+  bumped by every kick. A bridge call captures it at the rules
+  check and polls it during approval waits and the Studio wait; a
+  mismatch ends the answer with a generic kicked message that
+  carries no Studio result. Kicks while a call waits for approval
+  still cancel the approval as before.
+- RT-12 parameters: wrong-key replies slow after 3 consecutive
+  failures (250 ms doubling to a 2 second cap, reset by a correct
+  key). Two denials or registration timeouts inside 10 seconds
+  put registration on a 3 second cooldown (429 with the seconds
+  left). A kick clears both counters: a fresh join key is a fresh
+  seat. The registration deadline runs from request start,
+  including body read time.
+- RT-01: the two test env vars are debug-only. The integration
+  harness spawns debug builds, so tests keep working; release
+  builds ignore both variables entirely.
+- RT-02: the redactor is no longer per-token. It hides exact
+  secrets (join key and current session key) anywhere they
+  appear, any http(s) URL anywhere, bare trycloudflare hosts, and
+  any hex run of 32 or more characters whole.
+- RT-03: display escaping is faithful. Approval and detail views
+  JSON-quote argument keys and single-line values, frame
+  multi-line values behind a `| ` gutter, and encode unsafe
+  characters as `\u{...}` instead of replacing them, so distinct
+  names stay distinct and the shown name is the running name.
+  Clipboard copy text carries the same escaped form.
+- RT-06: Studio stderr is piped and drained sanitized (512
+  character cap per line) into the log. Upstream error text is
+  logged debug-escaped.
+- RT-08: the installer streams the download through a SHA-256
+  hasher and compares with the asset `digest` from the GitHub
+  release JSON (`sha256:<hex>`). Missing or malformed digest
+  refuses before downloading; a mismatch deletes the file and
+  refuses. PATH directory checks canonicalize both sides.
+- RT-15: console Ctrl-C now also flips the shared shutdown watch
+  directly, and the approval echo exits on shutdown. Shutdown
+  tasks already selected on the flag; the echo was the one that
+  did not.
+- RT-16: `--version` probes spawn the child directly, poll
+  `try_wait`, and kill plus reap at the deadline. The tunnel
+  supervisor puts cloudflared in its own process group on Unix
+  and signals the group on shutdown paths.
+- RT-17: `--update-wait-pid` is honoured only when the `.old`
+  file from a swap sits beside the exe, and `.old` cleanup moved
+  to after the one-instance lock is held.
+
+### Failures and corrections this phase
+
+- The phase 3 integration test
+  `hung_tool_call_times_out_and_frees_the_gate` encoded the old
+  RT-04 behaviour (next call runs right after a timeout). It was
+  rewritten as `hung_tool_call_times_out_and_holds_the_gate_until_reconnect`
+  for the owner-decided behaviour.
+- One bridge unit test expected approval argument lines without
+  the RT-03 gutter; updated to the framed form.
+- Local results (Linux sandbox, rustup stable 1.101.0): fmt
+  clean, clippy `-D warnings` clean, 180 unit and 20 integration
+  tests pass. Windows verification is CI only, as before.

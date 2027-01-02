@@ -47,9 +47,17 @@ pub struct Release {
 pub fn parse_latest(json: &str) -> Result<Option<Release>, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|err| format!("release data is not JSON: {err}"))?;
-    if value.get("draft").and_then(Value::as_bool) == Some(true)
-        || value.get("prerelease").and_then(Value::as_bool) == Some(true)
-    {
+    // Both fields must be present booleans (RT-13). A release object
+    // with them missing or null is not a shape this build accepts.
+    let draft = value
+        .get("draft")
+        .and_then(Value::as_bool)
+        .ok_or("release has no draft field")?;
+    let prerelease = value
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .ok_or("release has no prerelease field")?;
+    if draft || prerelease {
         return Ok(None);
     }
     let tag = value
@@ -65,8 +73,8 @@ pub fn parse_latest(json: &str) -> Result<Option<Release>, String> {
         .get("assets")
         .and_then(Value::as_array)
         .ok_or("release has no asset list")?;
-    let exe_url = asset_url(assets, EXE_ASSET)?;
-    let checksum_url = asset_url(assets, CHECKSUM_ASSET)?;
+    let exe_url = asset_url(assets, &tag, EXE_ASSET)?;
+    let checksum_url = asset_url(assets, &tag, CHECKSUM_ASSET)?;
     Ok(Some(Release {
         tag,
         version,
@@ -77,16 +85,45 @@ pub fn parse_latest(json: &str) -> Result<Option<Release>, String> {
 
 fn parse_tag(tag: &str) -> Result<Version, String> {
     let bare = tag.strip_prefix('v').unwrap_or(tag);
+    // Build metadata (`v0.2.0+999`) parses as a version but does not
+    // change ordering, so the tag this build would install from
+    // would not be the version it thinks it installed (RT-13).
+    if bare.contains('+') {
+        return Err(format!(
+            "release tag \"{tag}\" has build metadata, which is not accepted"
+        ));
+    }
     Version::parse(bare).map_err(|err| format!("release tag \"{tag}\" is not a version: {err}"))
 }
 
-fn asset_url(assets: &[Value], name: &str) -> Result<String, String> {
+/// True only for the exact download URL shape this repository
+/// publishes: this scheme and host, this repository, the release's
+/// own tag as one path segment, and the asset name as the last
+/// segment. No traversal, query, fragment, userinfo, or extra
+/// segment gets through (RT-13).
+fn is_expected_asset_url(url: &str, tag: &str, name: &str) -> bool {
+    let Some(rest) = url.strip_prefix(DOWNLOAD_PREFIX) else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let url_tag = segments.next().unwrap_or_default();
+    let url_name = segments.next().unwrap_or_default();
+    if segments.next().is_some() || url_tag != tag || url_name != name {
+        return false;
+    }
+    !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn asset_url(assets: &[Value], tag: &str, name: &str) -> Result<String, String> {
     let url = assets
         .iter()
         .find(|asset| asset.get("name").and_then(Value::as_str) == Some(name))
         .and_then(|asset| asset.get("browser_download_url").and_then(Value::as_str))
         .ok_or_else(|| format!("release has no {name}"))?;
-    if !url.starts_with(DOWNLOAD_PREFIX) {
+    if !is_expected_asset_url(url, tag, name) {
         return Err(format!("release asset {name} is not from this repository"));
     }
     Ok(url.to_owned())
@@ -101,17 +138,15 @@ pub fn is_newer(current: &str, candidate: &Version) -> bool {
 }
 
 /// Read a `sha256sum`-style file: `<64 hex>  StudioLeash.exe`, with an
-/// optional `*` before the name. A bare hash line is also accepted.
+/// optional `*` before the name. Only a line that names the file
+/// counts (RT-13): a bare hash line never wins over the named line,
+/// and a file with no named line is an error.
 pub fn parse_checksum(text: &str, file_name: &str) -> Result<String, String> {
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(hash) = parts.next() else { continue };
         let named = parts.next().map(|name| name.trim_start_matches('*'));
-        let matches_name = match named {
-            Some(name) => name == file_name,
-            None => true,
-        };
-        if matches_name && is_hex_digest(hash) {
+        if named == Some(file_name) && is_hex_digest(hash) {
             return Ok(hash.to_ascii_lowercase());
         }
     }
@@ -198,12 +233,17 @@ pub fn old_path(exe: &Path) -> PathBuf {
     exe.with_file_name(format!("{EXE_ASSET}.old"))
 }
 
-/// Write verified bytes to the staged path and flush them to disk.
+/// Write verified bytes to a fresh staging file beside the exe and
+/// flush them to disk. The staging name is unguessable and created
+/// with `create_new`, so a planted symlink at the old fixed `.new`
+/// name is never written through (RT-14). The returned path is what
+/// `swap_in` moves into place.
 pub fn stage(exe: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
-    let path = staged_path(exe);
+    let (path, mut file) =
+        crate::permissions::create_staging_file(exe, &format!("{EXE_ASSET}.new"))
+            .map_err(|err| format!("could not stage the update: {err}"))?;
     let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&path)?;
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -238,6 +278,18 @@ pub fn swap_in(exe: &Path, staged: &Path) -> Result<(), String> {
 /// process after it has waited for that exit. Failure is harmless.
 pub fn cleanup_old(exe: &Path) {
     let _ = std::fs::remove_file(old_path(exe));
+}
+
+/// The pid a launch should wait for, if any (RT-17). Only a freshly
+/// updated exe is told to wait, and it can tell it is one: a swap
+/// leaves the old exe beside it as `.old`. A launch that merely
+/// passes `--update-wait-pid` with no `.old` beside it waits for
+/// nobody, so no launch can park itself on an arbitrary process.
+pub fn update_wait_pid_for(exe: &Path, pid: Option<u32>) -> Option<u32> {
+    match pid {
+        Some(pid) if old_path(exe).exists() => Some(pid),
+        _ => None,
+    }
 }
 
 /// Start the new exe and tell it to wait for `wait_pid` to exit. On
@@ -383,11 +435,85 @@ mod tests {
         assert_eq!(parse_checksum(&text, EXE_ASSET), Ok("a".repeat(64)));
         let star = format!("{}  *StudioLeash.exe", "b".repeat(64));
         assert_eq!(parse_checksum(&star, EXE_ASSET), Ok("b".repeat(64)));
-        let bare = "c".repeat(64);
-        assert_eq!(parse_checksum(&bare, EXE_ASSET), Ok("c".repeat(64)));
         assert!(parse_checksum("not a hash", EXE_ASSET).is_err());
         let other = format!("{}  Other.exe", "d".repeat(64));
         assert!(parse_checksum(&other, EXE_ASSET).is_err());
+    }
+
+    #[test]
+    fn a_bare_hash_line_never_wins_over_the_named_line() {
+        // RT-13: the first bare hash used to be accepted as the exe
+        // hash even when a named line followed it.
+        let named = "a".repeat(64);
+        let text = format!("{}\n{named}  StudioLeash.exe\n", "c".repeat(64));
+        assert_eq!(parse_checksum(&text, EXE_ASSET), Ok(named));
+        assert!(parse_checksum(&"c".repeat(64), EXE_ASSET).is_err());
+    }
+
+    #[test]
+    fn asset_urls_must_match_the_exact_published_shape() {
+        // RT-13: traversal, query suffixes, extra segments, and a
+        // tag that is not this release's tag are all refused.
+        let good =
+            "https://github.com/ianthella/StudioLeash/releases/download/v0.2.0/StudioLeash.exe";
+        assert!(is_expected_asset_url(good, "v0.2.0", EXE_ASSET));
+        for url in [
+            "https://github.com/ianthella/StudioLeash/releases/download/../../evil/StudioLeash.exe",
+            "https://github.com/ianthella/StudioLeash/releases/download/v0.2.0/StudioLeash.exe?dl=1",
+            "https://github.com/ianthella/StudioLeash/releases/download/v@evil.example/StudioLeash.exe",
+            "https://github.com/ianthella/StudioLeash/releases/download/v9.9.9/StudioLeash.exe",
+            "https://github.com/ianthella/StudioLeash/releases/download/v0.2.0/extra/StudioLeash.exe",
+            "https://github.com/ianthella/StudioLeash/releases/download/v0.2.0/StudioLeash.exe.sha256",
+            "http://github.com/ianthella/StudioLeash/releases/download/v0.2.0/StudioLeash.exe",
+            "https://github.com@evil.example/ianthella/StudioLeash/releases/download/v0.2.0/StudioLeash.exe",
+        ] {
+            assert!(!is_expected_asset_url(url, "v0.2.0", EXE_ASSET), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_release_missing_draft_or_prerelease_fields_is_refused() {
+        // RT-13: only exact true excluded a release before.
+        let no_draft = RELEASE.replace("        \"draft\": false,\n", "");
+        assert!(!no_draft.contains("\"draft\""));
+        assert!(parse_latest(&no_draft).is_err());
+        let null_prerelease = RELEASE.replace("\"prerelease\": false", "\"prerelease\": null");
+        assert!(parse_latest(&null_prerelease).is_err());
+    }
+
+    #[test]
+    fn a_tag_with_build_metadata_is_refused() {
+        let json = RELEASE.replace("v0.2.0", "v0.2.0+999");
+        assert!(parse_latest(&json).is_err());
+    }
+
+    #[test]
+    fn a_wait_pid_is_honoured_only_beside_a_swapped_old_exe() {
+        // RT-17.
+        let dir = temp_dir("wait-pid");
+        let exe = dir.join(EXE_ASSET);
+        std::fs::write(&exe, b"new").expect("exe");
+        assert_eq!(update_wait_pid_for(&exe, Some(4242)), None);
+        std::fs::write(old_path(&exe), b"old").expect("old");
+        assert_eq!(update_wait_pid_for(&exe, Some(4242)), Some(4242));
+        assert_eq!(update_wait_pid_for(&exe, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_does_not_write_through_a_planted_symlink() {
+        // RT-14: the fixed staged name is never opened for writing.
+        let dir = temp_dir("stage-symlink");
+        let exe = dir.join(EXE_ASSET);
+        std::fs::write(&exe, b"current").expect("exe");
+        let victim = dir.join("victim.bin");
+        std::fs::write(&victim, b"keep me").expect("victim");
+        std::os::unix::fs::symlink(&victim, staged_path(&exe)).expect("plant symlink");
+        let staged = stage(&exe, b"new bytes").expect("stage");
+        assert_eq!(std::fs::read(&victim).expect("victim read"), b"keep me");
+        assert_eq!(std::fs::read(&staged).expect("staged read"), b"new bytes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

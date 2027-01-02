@@ -152,7 +152,10 @@ impl UpdateStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     Quit,
-    RetryStudio,
+    /// Reconnect to Studio from scratch. This is also how the user
+    /// releases the one-call gate after a call timed out while
+    /// Studio is still running it (RT-04).
+    ReconnectStudio,
     Kick,
     CopyInvite,
     InstallCloudflared,
@@ -225,6 +228,10 @@ pub struct App {
     /// Log lines waiting to be written to the saved log file. Only
     /// filled while "Save Logs To File" is on.
     saved_queue: Vec<String>,
+    /// Status text of a call Studio is still running after its wait
+    /// ended (a timeout or a kick), so the Session tab can show it
+    /// is still running instead of looking idle (RT-04, RT-05).
+    pub running_call: Option<String>,
 }
 
 impl App {
@@ -260,6 +267,7 @@ impl App {
             settings_selected: 0,
             update_status: UpdateStatus::Idle,
             saved_queue: Vec::new(),
+            running_call: None,
         }
     }
 
@@ -742,7 +750,7 @@ pub fn on_key(app: &mut App, code: crossterm::event::KeyCode) -> Option<AppActio
             None
         }
         KeyCode::Char('q') | KeyCode::Char('Q') => Some(AppAction::Quit),
-        KeyCode::Char('r') | KeyCode::Char('R') => Some(AppAction::RetryStudio),
+        KeyCode::Char('r') | KeyCode::Char('R') => Some(AppAction::ReconnectStudio),
         KeyCode::Enter => {
             if app.tab == Tab::Session {
                 open_selected_log(app)
@@ -1002,14 +1010,14 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(7),
+            Constraint::Length(8),
             Constraint::Length(3),
             Constraint::Min(0),
         ])
         .split(area);
     let (studio_text, studio_color) = studio_word(&app.studio.phase);
     let (tunnel_text, tunnel_color) = tunnel_word(&app.tunnel.phase);
-    let status_lines = vec![
+    let mut status_lines = vec![
         Line::from(vec![
             Span::raw("Studio: "),
             Span::styled(studio_text, Style::default().fg(studio_color)),
@@ -1022,6 +1030,17 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
         Line::from(sanitize_for_terminal(&app.tunnel.detail)),
         agent_line(&app.agent),
     ];
+    if let Some(running) = &app.running_call {
+        // A call Studio is still running after its wait ended stays
+        // visible here, with how to release its gate (RT-04, RT-05).
+        status_lines.push(Line::from(vec![
+            Span::raw("Call: "),
+            Span::styled(
+                sanitize_for_terminal(running),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]));
+    }
     let status = Paragraph::new(status_lines)
         .block(Block::default().borders(Borders::ALL).title("Status"))
         .wrap(Wrap { trim: true });
@@ -1038,7 +1057,7 @@ fn render_session(app: &mut App, frame: &mut Frame, area: Rect) {
         .split(chunks[1]);
     app.button_areas.clear();
     let labels = [
-        ("Retry Studio (R)", AppAction::RetryStudio),
+        ("Reconnect Studio (R)", AppAction::ReconnectStudio),
         ("Kick", AppAction::Kick),
         ("Copy Invite", AppAction::CopyInvite),
         ("Quit (Q)", AppAction::Quit),
@@ -1180,7 +1199,14 @@ fn render_permissions(app: &mut App, frame: &mut Frame, area: Rect) {
                 "  "
             };
             Line::from(vec![
-                Span::raw(format!("{marker}{} ", sanitize_for_terminal(&row.tool))),
+                // Tool names are encoded faithfully here (RT-11):
+                // two tools whose names differ only in an unsafe
+                // character are separate rows and must not look like
+                // the same row twice.
+                Span::raw(format!(
+                    "{marker}{} ",
+                    markup::escape_display_name(&row.tool)
+                )),
                 Span::styled(word, Style::default().fg(color)),
             ])
         })
@@ -1519,7 +1545,7 @@ mod tests {
         );
         assert_eq!(
             on_key(&mut app, crossterm::event::KeyCode::Char('r')),
-            Some(AppAction::RetryStudio)
+            Some(AppAction::ReconnectStudio)
         );
     }
 

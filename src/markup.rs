@@ -16,13 +16,24 @@ fn visible_symbol(c: char) -> Option<char> {
         // C0 controls, DEL, and C1 controls, which include the
         // bidirectional controls left over from that range.
         c if c.is_control() => Some('?'),
-        // Invisible characters that can hide or reorder text.
-        '\u{200B}'..='\u{200F}'
+        // Invisible characters that can hide or reorder text. This
+        // covers the ranges the phase 6 red team found passing
+        // through (RT-07): the Arabic letter mark, tag characters,
+        // the line and paragraph separators, the soft hyphen, the
+        // Mongolian vowel separator, U+2065 in the middle of the
+        // format block, and the musical begin and end marks.
+        '\u{00AD}'
+        | '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'
+        | '\u{2029}'
         | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206F}'
+        | '\u{2060}'..='\u{206F}'
         | '\u{FEFF}'
-        | '\u{FFF9}'..='\u{FFFB}' => Some('?'),
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E007F}' => Some('?'),
         _ => None,
     }
 }
@@ -68,6 +79,73 @@ pub fn display_lines(text: &str) -> Vec<String> {
         .lines()
         .map(ToOwned::to_owned)
         .collect()
+}
+
+/// Encode one unsafe character as literal `\u{hex}` text, so two
+/// different raw strings never collapse to the same display text the
+/// way replacing with `?` would (RT-03). Safe characters pass through.
+fn escape_char(c: char, out: &mut String) {
+    if is_unsafe_char(c) {
+        out.push_str(&format!("\\u{{{:x}}}", c as u32));
+    } else {
+        out.push(c);
+    }
+}
+
+/// A faithful terminal-safe encoding of a name, for places where the
+/// exact name matters: the approval popup, the call record, and the
+/// Permissions tab (RT-03). Unsafe characters become `\u{hex}` and a
+/// backslash is doubled, so the encoding stays unambiguous. Ordinary
+/// names read exactly as they are.
+pub fn escape_display_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            escape_char(c, &mut out);
+        }
+    }
+    out
+}
+
+/// A faithful JSON-style quoted encoding of a string, for argument
+/// keys and single-line string values in the approval and detail
+/// views (RT-03). Quotes and backslashes are escaped, and unsafe
+/// characters become `\u{hex}`, so a value can never break out of its
+/// quotes and pose as another field, and two different keys never
+/// display as the same key.
+pub fn json_escape_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => escape_char(other, &mut out),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Encode a line of a multi-line string value for display: unsafe
+/// characters become `\u{hex}` and tabs become four spaces, but the
+/// line itself is otherwise shown as it is, so Luau code still reads
+/// as code (RT-03). The caller frames these lines as value lines, so
+/// they cannot be mistaken for argument fields.
+pub fn escape_display_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            other => escape_char(other, &mut out),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +524,55 @@ mod tests {
         assert_eq!(sanitize_display("a\nb\tc\u{7}"), "a\nb    c?");
         assert_eq!(display_lines("a\nb").len(), 2);
         assert_eq!(display_lines("a\tb"), vec!["a    b".to_owned()]);
+    }
+
+    #[test]
+    fn missed_invisible_and_bidi_characters_become_visible() {
+        // RT-07: every character the red team found passing through
+        // unchanged is now an unsafe character.
+        for bad in [
+            '\u{061C}',  // Arabic letter mark
+            '\u{E0001}', // language tag
+            '\u{E0020}', // first tag character
+            '\u{E0041}', // tag 'A'
+            '\u{E007F}', // tag delete
+            '\u{2028}',  // line separator
+            '\u{2029}',  // paragraph separator
+            '\u{00AD}',  // soft hyphen
+            '\u{180E}',  // Mongolian vowel separator
+            '\u{2065}',  // unassigned in the format block
+            '\u{1D173}', // musical begin beam
+            '\u{1D17A}', // musical end phrase
+        ] {
+            assert!(is_unsafe_char(bad), "U+{:04X} must be unsafe", bad as u32);
+            assert_eq!(sanitize(&format!("a{bad}b")), "a?b", "U+{:04X}", bad as u32);
+            assert!(
+                contains_unsafe(&format!("agent{bad}")),
+                "U+{:04X} must fail a name check",
+                bad as u32
+            );
+        }
+        // Ordinary combining marks are text, not findings, and stay.
+        assert!(!is_unsafe_char('\u{0301}'));
+        assert!(!contains_unsafe("agent\u{0301}"));
+    }
+
+    #[test]
+    fn escaping_keeps_names_distinct() {
+        // RT-03: two names that differ only in an unsafe character
+        // encode differently, and a literal backslash cannot be
+        // mistaken for an encoded character.
+        assert_eq!(escape_display_name("plain"), "plain");
+        assert_eq!(escape_display_name("danger\u{7}tool"), "danger\\u{7}tool");
+        assert_eq!(escape_display_name("danger?tool"), "danger?tool");
+        assert_ne!(escape_display_name("a\u{7}b"), escape_display_name("a?b"));
+        assert_eq!(escape_display_name("a\\u{7}b"), "a\\\\u{7}b");
+        assert_eq!(escape_display_name("a\nb"), "a\\u{a}b");
+        // Quoted JSON form escapes quotes too.
+        assert_eq!(json_escape_display("a\"b"), "\"a\\\"b\"");
+        assert_eq!(json_escape_display("a\u{7}b"), "\"a\\u{7}b\"");
+        assert_eq!(json_escape_display("plain"), "\"plain\"");
+        assert_eq!(escape_display_line("a\tb\u{202e}"), "a    b\\u{202e}");
     }
 
     #[test]

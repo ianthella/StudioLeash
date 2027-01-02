@@ -50,7 +50,7 @@ accept or deny, and only an accepted agent gets a separate session
 key and can call tools. Registration closes when an agent is
 accepted. Kick voids both keys and copies a new invite. If Studio is
 closed or its MCP server is off, the Session tab says what to switch
-on; turn it on, then press Retry in StudioLeash. No restart is
+on; turn it on, then press Reconnect Studio in StudioLeash. No restart is
 needed.
 
 Options:

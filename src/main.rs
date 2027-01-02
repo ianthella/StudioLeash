@@ -1,6 +1,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use studioleash::app::{
     UpdateStatus,
 };
 use studioleash::approval::{self, ApprovalDecision, ApprovalQueue};
-use studioleash::bridge::{new_studio_handle, RulesHandle, StudioHandle};
+use studioleash::bridge::{new_studio_handle, CallActivity, RulesHandle, StudioHandle};
 use studioleash::clipboard::{Clipboard, SystemClipboard};
 use studioleash::config::{Config, ParsedArgs, DEFAULT_ASK_TIMEOUT_SECS, USAGE};
 use studioleash::job::JobGuard;
@@ -23,7 +24,7 @@ use studioleash::settings::{Settings, SettingsStore};
 use studioleash::single_instance::SingleInstanceGuard;
 use studioleash::studio::{default_studio_command, StudioCommand};
 use studioleash::studio_supervisor::{
-    new_status_handle, run_studio_supervisor, StudioPhase, StudioStatusHandle,
+    new_status_handle, run_studio_supervisor, StudioStatusHandle,
 };
 use studioleash::tunnel::{
     app_data_dir, install_cloudflared, new_tunnel_handle, resolve_cloudflared,
@@ -237,11 +238,12 @@ fn spawn_console_watcher(
     })
 }
 
-/// Console commands on stdin: accept, deny, kick, allow, denycall.
-/// This is the console counterpart of the TUI popups and buttons. Each
-/// pending registration and each waiting approval needs its own typed
-/// decision. EOF (stdin closed, as in tests that never type) just ends
-/// this task; the server keeps running.
+/// Console commands on stdin: accept, deny, kick, allow, denycall,
+/// reconnect. This is the console counterpart of the TUI popups and
+/// buttons. Each pending registration and each waiting approval needs
+/// its own typed decision. EOF (stdin closed, as in tests that never
+/// type) just ends this task; the server keeps running.
+#[allow(clippy::too_many_arguments)]
 fn spawn_console_commands(
     admission: Arc<Admission>,
     approvals: Arc<ApprovalQueue>,
@@ -250,6 +252,7 @@ fn spawn_console_commands(
     clipboard: Arc<dyn Clipboard>,
     log: mpsc::Sender<String>,
     mut shutdown: watch::Receiver<bool>,
+    retry_tx: mpsc::Sender<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -280,7 +283,7 @@ fn spawn_console_commands(
                     let line = match approvals.decide(ApprovalDecision::Allow) {
                         Some((request, _)) => format!(
                             "Allowed \"{}\". It runs now.",
-                            sanitize_for_terminal(&request.tool)
+                            studioleash::markup::escape_display_name(&request.tool)
                         ),
                         None if approvals.is_waiting() => {
                             "Too soon. The approval popup ignores input for its first half second."
@@ -294,7 +297,7 @@ fn spawn_console_commands(
                     let line = match approvals.decide(ApprovalDecision::Deny) {
                         Some((request, _)) => format!(
                             "Denied \"{}\". It was not sent to Studio.",
-                            sanitize_for_terminal(&request.tool)
+                            studioleash::markup::escape_display_name(&request.tool)
                         ),
                         None if approvals.is_waiting() => {
                             "Too soon. The approval popup ignores input for its first half second."
@@ -311,7 +314,7 @@ fn spawn_console_commands(
                         let _ = log
                             .send(format!(
                                 "Waiting approval for \"{}\" cancelled. It will not run.",
-                                sanitize_for_terminal(&request.tool)
+                                studioleash::markup::escape_display_name(&request.tool)
                             ))
                             .await;
                     }
@@ -346,10 +349,20 @@ fn spawn_console_commands(
                         let _ = log.send(format!("Join key: {join_key}")).await;
                     }
                 }
+                "reconnect" => {
+                    // Reconnect Studio from scratch. This also releases
+                    // the one-call gate of a call Studio is still
+                    // running after a timeout (RT-04).
+                    if retry_tx.try_send(()).is_ok() {
+                        let _ = log.send("Reconnecting Studio.".to_owned()).await;
+                    } else {
+                        let _ = log.send("A reconnect is already queued.".to_owned()).await;
+                    }
+                }
                 _ => {
                     let _ = log
                         .send(
-                            "Unknown console command. Type accept, deny, kick, allow, or denycall."
+                            "Unknown console command. Type accept, deny, kick, allow, denycall, or reconnect."
                                 .to_owned(),
                         )
                         .await;
@@ -394,16 +407,23 @@ async fn run(config: Config) -> anyhow::Result<()> {
     // A freshly updated exe waits for the exe it replaces to exit. That
     // releases the one-instance lock, and the old process's job closes
     // with it. Then the old `.old` file can be deleted.
+    // A wait pid is honoured only beside the `.old` a swap leaves
+    // (RT-17), and the `.old` is deleted only once this launch holds
+    // the one-instance lock, so a rejected duplicate launch deletes
+    // nothing.
     let current_exe = std::env::current_exe().ok();
-    if let Some(pid) = config.update_wait_pid {
+    let wait_pid = current_exe
+        .as_deref()
+        .and_then(|exe| updater::update_wait_pid_for(exe, config.update_wait_pid));
+    if let Some(pid) = wait_pid {
         updater::wait_for_exit(pid, updater::WAIT_FOR_EXIT);
-    }
-    if let Some(exe) = &current_exe {
-        updater::cleanup_old(exe);
     }
     // Held for the whole run. Dropping either guard below ends the
     // one-instance lock and, on Windows, the job that kills children.
-    let _instance = acquire_instance(config.update_wait_pid.is_some())?;
+    let _instance = acquire_instance(wait_pid.is_some())?;
+    if let Some(exe) = &current_exe {
+        updater::cleanup_old(exe);
+    }
     // Held until run returns. On Windows, dropping it closes the job
     // and kills every child still assigned to it.
     let (job_warning, _job_guard) = match JobGuard::create() {
@@ -426,6 +446,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
     if config.ask_timeout_secs == DEFAULT_ASK_TIMEOUT_SECS {
         config.ask_timeout_secs = settings_store.settings().ask_timeout_secs;
     }
+    // Shared with the bridge: the running-call status for the
+    // Session tab (RT-04, RT-05) and the live Ask Timeout, so a
+    // Settings change applies to the next call at once.
+    let activity = Arc::new(CallActivity::new());
+    let ask_timeout_handle = Arc::new(AtomicU64::new(config.ask_timeout_secs));
     // Permission rules live in the data folder. A missing or corrupt
     // file leaves every rule at Ask, never Allow.
     let rules = Arc::new(std::sync::Mutex::new(RuleStore::load(
@@ -457,6 +482,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             &data_dir,
             job_warning,
             settings_store,
+            activity,
+            ask_timeout_handle,
         )
         .await
     } else {
@@ -470,6 +497,8 @@ async fn run(config: Config) -> anyhow::Result<()> {
             command,
             tunnel_resolution,
             job_warning,
+            activity,
+            ask_timeout_handle,
         )
         .await
     }
@@ -499,10 +528,14 @@ fn console_call_line(record: &CallRecord) -> String {
 fn spawn_console_approval_echo(
     approvals: Arc<ApprovalQueue>,
     log: mpsc::Sender<String>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut shown: Option<u64> = None;
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             let waiting = approvals.snapshot();
             let current = waiting.as_ref().map(|(request, _)| request.id);
             if current != shown {
@@ -515,7 +548,7 @@ fn spawn_console_approval_echo(
                     let _ = log
                         .send(format!(
                             "Tool \"{}\" asks for permission. Denies itself in {}. Arguments: {}. Type allow or denycall.",
-                            sanitize_for_terminal(&request.tool),
+                            studioleash::markup::escape_display_name(&request.tool),
                             approval::countdown_text(*remaining),
                             sanitize_for_terminal(&arguments)
                         ))
@@ -523,7 +556,15 @@ fn spawn_console_approval_echo(
                 }
                 shown = current;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
         }
     })
 }
@@ -539,6 +580,8 @@ async fn run_console(
     command: StudioCommand,
     tunnel_resolution: Option<Result<ResolvedCloudflared, String>>,
     job_warning: Option<String>,
+    activity: Arc<CallActivity>,
+    ask_timeout_handle: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
     init_tracing();
     if let Some(message) = &job_warning {
@@ -553,13 +596,23 @@ async fn run_console(
 
     // The retry sender is held for the whole run. Dropping it would
     // end the supervisor after its first failed connection.
-    let (_retry_tx, studio_task) = spawn_studio(
+    let (retry_tx, studio_task) = spawn_studio(
         command,
         studio_handle.clone(),
         studio_status,
         log_tx.clone(),
         shutdown_rx.clone(),
     );
+    // Ctrl-C in console mode flips the shared shutdown flag at once,
+    // beside the server's own graceful shutdown, so every console
+    // task ends together instead of one waiting on another (RT-15).
+    {
+        let ctrl_c_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = ctrl_c_tx.send(true);
+        });
+    }
     let clipboard: Arc<dyn Clipboard> = Arc::new(SystemClipboard);
     let mut tunnel_task = None;
     match &tunnel_resolution {
@@ -599,7 +652,8 @@ async fn run_console(
     // automatic acceptance here.
     let watcher_task =
         spawn_console_watcher(admission.clone(), log_tx.clone(), shutdown_rx.clone());
-    let approval_echo_task = spawn_console_approval_echo(approvals.clone(), log_tx.clone());
+    let approval_echo_task =
+        spawn_console_approval_echo(approvals.clone(), log_tx.clone(), shutdown_rx.clone());
     let commands_task = spawn_console_commands(
         admission.clone(),
         approvals.clone(),
@@ -608,6 +662,7 @@ async fn run_console(
         clipboard,
         log_tx.clone(),
         shutdown_rx.clone(),
+        retry_tx,
     );
 
     println!("StudioLeash {}", studioleash::VERSION);
@@ -619,7 +674,7 @@ async fn run_console(
             invite_text(&format!("http://{addr}"), &join_key)
         );
     }
-    println!("Console commands: accept, deny, kick, allow, denycall");
+    println!("Console commands: accept, deny, kick, allow, denycall, reconnect");
     println!("Registration waits for accept or deny here. There is no automatic acceptance.");
     println!("A tool call with an Ask rule waits for allow or denycall here.");
 
@@ -633,6 +688,8 @@ async fn run_console(
             records: Some(record_tx),
             tool_timeout: Duration::from_secs(config.tool_timeout_secs),
             ask_timeout: Duration::from_secs(config.ask_timeout_secs),
+            activity,
+            ask_timeout_handle,
         },
         shutdown_rx.clone(),
     )
@@ -727,10 +784,16 @@ fn install_release(release: &Release) -> Result<String, String> {
     Ok(release.version.to_string())
 }
 
-/// Exact secrets to hide from the saved log. Key-shaped text is hidden
-/// by the redactor too.
+/// Exact secrets to hide from the saved log: the join key and, when
+/// an agent is admitted, the session key (RT-02). Key-shaped text is
+/// hidden by the redactor too, which covers a key after a kick has
+/// rotated it.
 fn join_key_secrets(admission: &Admission) -> Vec<String> {
-    admission.join_key_str().into_iter().collect()
+    let mut secrets = admission.join_key_str().into_iter().collect::<Vec<_>>();
+    if let Some(session) = admission.session_key_str() {
+        secrets.push(session);
+    }
+    secrets
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,6 +809,8 @@ async fn run_tui(
     data_dir: &Path,
     job_warning: Option<String>,
     mut settings_store: SettingsStore,
+    activity: Arc<CallActivity>,
+    ask_timeout_handle: Arc<AtomicU64>,
 ) -> anyhow::Result<()> {
     // Tracing stays off in TUI mode: its stderr writer would corrupt
     // the alternate screen. Status and log lines go through the log
@@ -776,6 +841,8 @@ async fn run_tui(
             records: Some(record_tx),
             tool_timeout: Duration::from_secs(config.tool_timeout_secs),
             ask_timeout: Duration::from_secs(config.ask_timeout_secs),
+            activity: activity.clone(),
+            ask_timeout_handle: ask_timeout_handle.clone(),
         },
         shutdown_rx.clone(),
     ));
@@ -954,6 +1021,11 @@ async fn run_tui(
         app.set_approval(approvals.snapshot());
         app.set_studio(studio_status.read().await.clone());
         app.set_agent(admission.snapshot().seat);
+        let running_now = activity.snapshot_text();
+        if app.running_call != running_now {
+            app.running_call = running_now;
+            app.dirty = true;
+        }
         let tunnel_now = tunnel_handle.read().await.clone();
         if let Some(url) = &tunnel_now.url {
             if last_tunnel_url.as_deref() != Some(url.as_str()) {
@@ -1036,13 +1108,18 @@ async fn run_tui(
                 AppAction::Quit => {
                     app.should_quit = true;
                 }
-                AppAction::RetryStudio => {
-                    if app.studio.phase == StudioPhase::Up {
-                        app.push_log("Studio is already up.".to_owned());
-                    } else if retry_tx.try_send(()).is_ok() {
-                        app.push_log("Retry requested.".to_owned());
+                AppAction::ReconnectStudio => {
+                    // Close the current Studio connection and start a
+                    // fresh one. That is the force release for the
+                    // one-call gate a timed-out call still holds
+                    // (RT-04): the call fails with its connection, so
+                    // the gate frees. The supervisor respawns Studio
+                    // at once; if the MCP server is still off it
+                    // lands in the down state as before.
+                    if retry_tx.try_send(()).is_ok() {
+                        app.push_log("Reconnecting Studio.".to_owned());
                     } else {
-                        app.push_log("Retry is already queued.".to_owned());
+                        app.push_log("A reconnect is already queued.".to_owned());
                     }
                 }
                 AppAction::Kick => {
@@ -1051,7 +1128,7 @@ async fn run_tui(
                     if let Some(request) = approvals.cancel() {
                         app.push_log(format!(
                             "Waiting approval for \"{}\" cancelled. It will not run.",
-                            sanitize_for_terminal(&request.tool)
+                            studioleash::markup::escape_display_name(&request.tool)
                         ));
                     }
                     let outcome = admission.kick();
@@ -1091,14 +1168,14 @@ async fn run_tui(
                 AppAction::ApproveCall => match approvals.decide(ApprovalDecision::Allow) {
                     Some((request, _)) => app.push_log(format!(
                         "Approved \"{}\". It runs now.",
-                        sanitize_for_terminal(&request.tool)
+                        studioleash::markup::escape_display_name(&request.tool)
                     )),
                     None => app.push_log("No tool call is waiting for approval.".to_owned()),
                 },
                 AppAction::DenyCall => match approvals.decide(ApprovalDecision::Deny) {
                     Some((request, _)) => app.push_log(format!(
                         "Denied \"{}\". It was not sent to Studio.",
-                        sanitize_for_terminal(&request.tool)
+                        studioleash::markup::escape_display_name(&request.tool)
                     )),
                     None => app.push_log("No tool call is waiting for approval.".to_owned()),
                 },
@@ -1126,7 +1203,7 @@ async fn run_tui(
                         Ok(rule) => {
                             app.push_log(format!(
                                 "Rule for \"{}\" is now {}.",
-                                sanitize_for_terminal(&tool),
+                                studioleash::markup::escape_display_name(&tool),
                                 rule.label()
                             ));
                         }
@@ -1279,6 +1356,12 @@ async fn run_tui(
                             settings_store.update(|s| {
                                 s.ask_timeout_secs = Settings::next_ask_timeout(s.ask_timeout_secs);
                             });
+                            // Applies to the next call at once, no
+                            // restart needed.
+                            ask_timeout_handle.store(
+                                settings_store.settings().ask_timeout_secs,
+                                Ordering::SeqCst,
+                            );
                         }
                         SettingRow::SaveLogs => {
                             settings_store.update(|s| s.save_logs_to_file = !s.save_logs_to_file);

@@ -2,7 +2,8 @@
 //! releases on crash. On other platforms it is a lock file. The guard
 //! must be held for the life of the process. Tests that run several
 //! app processes in parallel set `STUDIOLEASH_INSTANCE_NAME` to give
-//! each process its own guard; real launches leave it unset.
+//! each process its own guard; only debug builds read it, so it
+//! cannot name a second instance in a release build (RT-01).
 
 #[cfg(not(windows))]
 use std::path::{Path, PathBuf};
@@ -22,21 +23,36 @@ pub struct SingleInstanceGuard {
     path: Option<PathBuf>,
 }
 
+/// The suffix for one named instance. The environment variable is
+/// read only in debug builds, where the parallel tests set it for
+/// each spawned process (RT-01). A release build ignores it entirely,
+/// so no local process can start a second instance beside the one
+/// the operator is looking at.
 fn instance_suffix() -> String {
-    match std::env::var("STUDIOLEASH_INSTANCE_NAME") {
-        Ok(name) => {
-            let cleaned: String = name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .take(32)
-                .collect();
-            if cleaned.is_empty() {
-                String::new()
-            } else {
-                format!("-{cleaned}")
-            }
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("STUDIOLEASH_INSTANCE_NAME") {
+            Ok(name) => clean_suffix(&name),
+            Err(_) => String::new(),
         }
-        Err(_) => String::new(),
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        String::new()
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn clean_suffix(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        String::new()
+    } else {
+        format!("-{cleaned}")
     }
 }
 
@@ -162,7 +178,27 @@ mod tests {
 
     #[test]
     fn suffix_is_cleaned() {
-        assert_eq!(instance_suffix(), String::new());
+        assert_eq!(clean_suffix("second"), "-second");
+        assert_eq!(clean_suffix("a/b"), "-ab");
+        assert_eq!(clean_suffix("!!!"), String::new());
+        assert_eq!(clean_suffix(""), String::new());
+    }
+
+    #[test]
+    fn the_test_env_var_is_read_only_in_debug_builds() {
+        // RT-01. Tests in this module read the same variable, so they
+        // hold one lock while touching it.
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _held = ENV_LOCK.lock().expect("env lock");
+        std::env::set_var("STUDIOLEASH_INSTANCE_NAME", "second");
+        let suffix = instance_suffix();
+        std::env::remove_var("STUDIOLEASH_INSTANCE_NAME");
+        if cfg!(debug_assertions) {
+            assert_eq!(suffix, "-second");
+        } else {
+            assert_eq!(suffix, String::new(), "release builds must ignore it");
+        }
     }
 
     #[cfg(not(windows))]

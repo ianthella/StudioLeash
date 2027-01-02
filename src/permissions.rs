@@ -210,10 +210,27 @@ impl RuleStore {
             .collect()
     }
 
+    /// True when a tool name can be kept in the rules file. The name
+    /// is stored exactly as Studio sent it (RT-11), control
+    /// characters included: JSON carries them escaped, and the file
+    /// parser accepts them. Only a name the parser would refuse, or
+    /// one past the entry cap, is turned away, so a hostile or buggy
+    /// tool list can never make this app write a file it will itself
+    /// call corrupt at the next start.
+    fn persistable(tool: &str) -> bool {
+        !tool.is_empty() && tool.chars().count() <= MAX_TOOL_NAME_CHARS
+    }
+
     /// Record a tool Studio has sent, so it appears on the Permissions
-    /// tab with the default Ask. Existing rules are left alone.
+    /// tab with the default Ask. Existing rules are left alone. A
+    /// name that cannot be kept is not recorded: its calls still Ask
+    /// at call time, and nothing is written that would brick the
+    /// file (RT-11).
     pub fn register_tool(&mut self, tool: &str) {
-        if tool.is_empty() || self.rules.contains_key(tool) {
+        if !Self::persistable(tool) || self.rules.contains_key(tool) {
+            return;
+        }
+        if self.rules.len() >= MAX_RULE_ENTRIES {
             return;
         }
         self.rules.insert(tool.to_owned(), Rule::Ask);
@@ -224,7 +241,14 @@ impl RuleStore {
 
     /// Set one rule and persist it. Returns the save error, if any. A
     /// failed save leaves the rule stored in memory but not trusted.
+    /// A name that cannot be kept in the file is refused outright, so
+    /// an unsaveable Allow can never take effect (RT-11).
     pub fn set_rule(&mut self, tool: &str, rule: Rule) -> Result<(), String> {
+        if !Self::persistable(tool) {
+            return Err(
+                "that tool name is too long to save a rule for; the tool still asks".to_owned(),
+            );
+        }
         self.rules.insert(tool.to_owned(), rule);
         self.save()
     }
@@ -285,16 +309,90 @@ impl std::fmt::Debug for RuleStore {
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("{}: {err}", parent.display()))?;
+/// A random suffix for a staging file, so the name is never one a
+/// local process could plant ahead of time (RT-14).
+pub(crate) fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut bytes = [0u8; 8];
+    let random = getrandom::fill(&mut bytes)
+        .map(|()| {
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    format!("{}-{}-{random}", std::process::id(), n)
+}
+
+/// Create a fresh staging file beside `target` with `create_new`, so
+/// a planted symlink or regular file at a predictable temp name is
+/// never written through (RT-14). Returns the path and the open file.
+pub(crate) fn create_staging_file(
+    target: &Path,
+    prefix: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::io;
+    let dir = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = dir {
+        std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    }
+    let dir = dir.map(Path::to_path_buf).unwrap_or_default();
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..16 {
+        let path = dir.join(format!("{prefix}.{}", unique_suffix()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(format!("{}: {err}", path.display()));
+            }
         }
     }
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|err| format!("{}: {err}", temp.display()))?;
-    std::fs::rename(&temp, path).map_err(|err| format!("{}: {err}", path.display()))
+    Err(format!(
+        "could not create a staging file {}: {}",
+        dir.join(prefix).display(),
+        last_err.map(|err| err.to_string()).unwrap_or_default()
+    ))
+}
+
+/// Write bytes to a unique staging file beside `target`, then rename
+/// it over the target. The rename replaces a symlink at the target
+/// itself rather than writing through it, and the staging name is
+/// unguessable, so neither name can be planted to redirect the write
+/// (RT-14).
+pub(crate) fn write_atomic_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let prefix = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "staging".to_owned());
+    let (temp, mut file) = create_staging_file(target, &prefix)?;
+    let result = (|| -> Result<(), String> {
+        file.write_all(bytes)
+            .map_err(|err| format!("{}: {err}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, target).map_err(|err| format!("{}: {err}", target.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic_bytes(path, text.as_bytes())
 }
 
 /// Parse rules file text. Every entry must be a known rule word for a
@@ -307,10 +405,14 @@ pub fn parse_rules(bytes: &[u8]) -> Result<BTreeMap<String, Rule>, String> {
     let Some(object) = value.as_object() else {
         return Err("the rules file must be a JSON object".to_owned());
     };
-    if let Some(version) = object.get("version") {
-        if version.as_u64() != Some(RULES_VERSION) {
-            return Err("unsupported rules file version".to_owned());
-        }
+    // The version field is required (RT-10). A file with no version
+    // is not a rules file this build understands, so nothing in it
+    // is trusted, exactly like a wrong version.
+    let Some(version) = object.get("version") else {
+        return Err("the rules file has no version".to_owned());
+    };
+    if version.as_u64() != Some(RULES_VERSION) {
+        return Err("unsupported rules file version".to_owned());
     }
     let Some(entries) = object.get("rules").and_then(Value::as_object) else {
         return Err("the rules file has no rules object".to_owned());
@@ -469,6 +571,75 @@ mod tests {
         assert_eq!(store.effective("echo"), Rule::Allow);
         store.register_tool("multi_edit");
         assert_eq!(store.effective("multi_edit"), Rule::Ask);
+    }
+
+    #[test]
+    fn a_rules_file_with_no_version_is_corrupt() {
+        // RT-10: the missing field used to be the one fail-open shape.
+        let store =
+            RuleStore::from_text(temp_path("no-version"), "{\"rules\":{\"echo\":\"allow\"}}");
+        assert!(matches!(store.file_state(), FileState::Corrupt(_)));
+        assert_eq!(store.effective("echo"), Rule::Ask);
+        assert_eq!(store.rule_for("echo"), Rule::Ask);
+    }
+
+    #[test]
+    fn a_hostile_tool_name_keeps_its_own_raw_rule() {
+        // RT-11: a name with a control character and the plain name
+        // it sanitizes to are two tools with two rules.
+        let path = temp_path("raw-name");
+        let mut store = RuleStore::load(path.clone());
+        store.register_tool("danger\u{7}tool");
+        store.register_tool("danger?tool");
+        assert_eq!(store.tools().len(), 2);
+        store
+            .set_rule("danger\u{7}tool", Rule::Deny)
+            .expect("save deny");
+        drop(store);
+        let reloaded = RuleStore::load(path);
+        assert_eq!(reloaded.file_state(), &FileState::Loaded);
+        assert_eq!(reloaded.effective("danger\u{7}tool"), Rule::Deny);
+        assert_eq!(reloaded.effective("danger?tool"), Rule::Ask);
+    }
+
+    #[test]
+    fn an_overlong_tool_name_cannot_brick_the_file() {
+        // RT-11: a name over the parser cap is never written, so the
+        // next start still loads every other rule.
+        let path = temp_path("overlong");
+        let mut store = RuleStore::load(path.clone());
+        store.register_tool("echo");
+        store.register_tool(&"t".repeat(MAX_TOOL_NAME_CHARS + 44));
+        assert!(store
+            .set_rule(&"t".repeat(MAX_TOOL_NAME_CHARS + 44), Rule::Allow)
+            .is_err());
+        assert_eq!(store.tools().len(), 1);
+        drop(store);
+        let reloaded = RuleStore::load(path);
+        assert_eq!(reloaded.file_state(), &FileState::Loaded);
+        assert_eq!(reloaded.effective("echo"), Rule::Ask);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_at_the_temp_name_is_not_written_through() {
+        // RT-14: staging uses a fresh create_new name, so the old
+        // fixed `.tmp` name is never opened for writing at all.
+        let path = temp_path("symlink-tmp");
+        let dir = path.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&dir).expect("dir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").expect("victim");
+        let planted = path.with_extension("json.tmp");
+        std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
+        let mut store = RuleStore::load(path.clone());
+        store.set_rule("echo", Rule::Allow).expect("save");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim read"),
+            "keep me"
+        );
+        let reloaded = RuleStore::load(path);
+        assert_eq!(reloaded.effective("echo"), Rule::Allow);
     }
 
     #[test]

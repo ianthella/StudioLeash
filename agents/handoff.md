@@ -1,44 +1,48 @@
 # Handoff
 
-Phase 6 is done as testing only. The red team attacked a local
-build against the fake Studio server and fake cloudflared, found
-18 items, and fixed none of them except the instructed
-`launch_new` console change. The findings are in
-`agents/redteam.md` (RT-01 to RT-18, each with severity,
-reproduction, and impact). No unauthenticated remote bypass was
-found. Phase 7, which owns the fixes, has not started; the owner
-decides when.
-
-Read `agents/redteam.md` and the Phase 6 section of
-`agents/decisions.md` before changing the instance lock env vars,
-the saved-log redactor, approval rendering, the bridge timeout or
-kick paths, cloudflared discovery, rules parsing, the markup
-character ranges, or console shutdown.
+Phase 7 is done. Every phase 6 finding RT-01 to RT-17 is fixed,
+each with a regression test. RT-18 is intended behaviour and was
+left alone. Statuses and test names are in the "Phase 7 fix
+status" section of `agents/redteam.md`; decisions and the two
+behaviour reversals (RT-04 gate holding, Ask Timeout applying at
+once) are in the Phase 7 section of `agents/decisions.md`. Read
+both before touching the bridge timeout or kick paths, the
+saved-log redactor, admission, or cloudflared install.
 
 ## Repo state
 
-- Branch `main`. Phase 6 adds: the `launch_new` fix in
-  `src/updater.rs`, `agents/redteam.md`, the Report section of
-  `agents/phases/06.md`, a Phase 6 section in
-  `agents/decisions.md`, and this handoff. `agents/master.md` was
-  not changed.
-- Everything from phase 5 still stands (Settings tab, updater,
-  saved log, release workflow). The one behaviour change is the
-  instructed fix: the updated exe now starts with
-  `CREATE_NEW_CONSOLE` (with `CREATE_BREAKAWAY_FROM_JOB` first,
-  plain new console as fallback) so it does not die with the old
-  console. That code is Windows-only and is verified by CI only;
-  it has not run on Windows yet.
-- Headline findings, for the next reader: RT-01 (High, local) the
-  `STUDIOLEASH_INSTANCE_NAME` test env var works in the release
-  build and defeats the one-instance lock; RT-02 saved log leaks
-  session keys in embedded forms; RT-03 approval text can be
-  spoofed and shows the sanitized tool name while the raw name
-  runs; RT-04 a timed-out call frees the one-call gate while
-  Studio may still be running it; RT-05 kick does not stop an
-  already-approved call; RT-08 cloudflared verification accepts
-  any executable that prints something. Fixes are phase 7,
-  suggested order RT-01, RT-02, RT-03, RT-04, RT-05, then the rest.
+- Branch `main`. Phase 7 changes: `src/admission.rs` (generation,
+  cooldown, failure delay, request-start deadline),
+  `src/bridge.rs` (background calls holding the gate, activity
+  record, live Ask Timeout), `src/server.rs` (RT-12 register
+  handling), `src/studio.rs` and `src/studio_supervisor.rs`
+  (RT-06 stderr drain, Reconnect Studio respawn), `src/tunnel.rs`
+  (RT-08 digest verify and canonical PATH checks, RT-09 URL
+  forms, RT-16 killed probes), `src/saved_log.rs` (RT-02),
+  `src/markup.rs` (RT-07 ranges, faithful display escaping),
+  `src/log_view.rs` and `src/approval.rs` (RT-03),
+  `src/permissions.rs` and `src/settings.rs` (RT-10, RT-11,
+  RT-14), `src/updater.rs` (RT-13, RT-14, RT-17),
+  `src/single_instance.rs` (RT-01), `src/app.rs` (Reconnect
+  Studio button, running-call line), `src/main.rs` (wiring,
+  console `reconnect` command, RT-15 shutdown), tests, and the
+  phase notes. `agents/master.md` was not changed. `README.md`
+  wording was updated where Retry became Reconnect Studio.
+- Retry Studio is now Reconnect Studio everywhere (button, `R`
+  key, console `reconnect` command, hints). Pressing it while
+  Studio is up closes the connection and respawns; that is the
+  force release for a gate held by a still-running call (RT-04).
+- The test env vars `STUDIOLEASH_INSTANCE_NAME` and
+  `STUDIOLEASH_DATA_DIR` are read only in debug builds. The
+  integration harness spawns debug builds, so tests are
+  unaffected; a release build ignores both.
+- Headline behaviour changes for the next reader: a tool timeout
+  answers at once but the gate stays held until Studio answers
+  or the user reconnects (RT-04); a kick during a running call
+  ends its answer with no Studio result (RT-05); Ask Timeout
+  changes apply to the next call at once; registration slows
+  down after repeated failures and denials (RT-12); cloudflared
+  installs must match GitHub's published SHA-256 digest (RT-08).
 
 ## Build and test
 
@@ -49,13 +53,16 @@ cargo test
 cargo build --release
 ```
 
-Phase 6 local results (Linux sandbox, rustup stable 1.101.0 in
+Phase 7 local results (Linux sandbox, rustup stable 1.101.0 in
 `~/.cargo/bin`; the sandbox default cargo 1.85.1 is below the
-crate MSRV 1.88): fmt clean, clippy clean, 148 unit and 19
-integration tests pass, release build succeeds. The Windows
-target cannot be built on the Linux sandbox (`ring` needs an
-MSVC C compiler), so Windows-only code is verified by the CI
-Windows job only.
+crate MSRV 1.88): fmt clean, clippy clean, 180 unit and 20
+integration tests pass. Debug builds needed
+`CARGO_PROFILE_DEV_DEBUG=0` to link comfortably on this sandbox.
+The Windows target cannot be built on the Linux sandbox (`ring`
+needs an MSVC C compiler), so Windows-only code is verified by
+the CI Windows job only. CI result for the phase 7 commits is
+recorded at the end of the Phase 7 section of
+`agents/decisions.md`.
 
 ## Try it with the fake server (no Studio needed)
 
@@ -66,62 +73,67 @@ target\release\studioleash.exe --no-tunnel --studio-command target\release\fake_
 ```
 
 Register, accept, `tools/list`, `echo`, the approval popup, and
-the corrupt permissions file behave as in earlier phases. For
-phase 6 regressions worth re-running after any fix, the
-reproductions in `agents/redteam.md` are written to be repeated
-against this fake setup (plus raw HTTP requests; the invite text
-printed at startup contains neither the port example nor the
-headers needed for the media-type cases, which the redteam
-rerun used explicitly).
+the corrupt permissions file behave as in earlier phases. Phase
+7 behaviours worth trying by hand: a `sleep` call past
+`--tool-timeout-secs` (the gate stays held; Reconnect Studio
+releases it), a kick during a `sleep` call in console mode, and
+repeated wrong join keys at `/register` (replies slow down).
 
 ## Still untested
 
-Real Studio, real tunnel, and Windows (not done in phase 6, by
-scope):
+Real Studio, real tunnel, and Windows (phase 7 was tested
+against the fake Studio server and canned bodies only):
 
+- RT-04 and RT-05 against real Studio: a long real call (for
+  example a playtest or generation tool) past the timeout, then
+  Reconnect Studio, confirming the gate releases and the new
+  connection works. The fake server sleep is a stand-in.
+- RT-08 end to end on Windows: install cloudflared through the
+  popup with the live GitHub release (digest match), and once
+  with a tampered body or digest source to see the refusal.
+  The digest shape was confirmed against the live API in phase
+  7 (tag 2026.12.2 at the time), but no live install ran.
 - RT-16 on Windows: close the window with a fake `cloudflared`
   whose `--version` hangs, and with a fake that spawns its own
-  child, and confirm the job object reaps both. Linux showed a
-  leaked `--version` process and an orphaned grandchild after
-  SIGKILL; the Windows job path is code-read only.
+  child, and confirm the job object reaps both. Unix now kills
+  the probe child and the tunnel process group directly.
 - The `launch_new` fix end to end on Windows: publish a test
   release, install the update, and confirm the new exe opens in
   its own console and survives the old window closing.
 - Real clipboard contents on a desktop (Xvfb could not read them
-  back; RT-18 is code-read only).
+  back; RT-18 is code-read only, and unchanged).
 - Real cloudflared output lines against `parse_tunnel_url` and
-  `sanitize_tunnel_line` (RT-09 used planted line shapes).
+  `sanitize_tunnel_line` (RT-09 used planted line shapes,
+  including the trailing path and query forms).
 - Real Studio behaviour with `studio_id` arguments and multiple
   Studio instances: rules key on tool name only, and arguments
   pass through verbatim, so an admitted agent can address any
   instance Studio exposes. Confirm that matches the owner's
-  intent for the multi-instance case in the Roblox docs.
-- TUI by eye on a real desktop for the RT-03 spoof shapes; the
-  phase 6 TUI checks were pty screen scrapes.
+  intent for the multi-instance case in the Roblox docs. The
+  docs page was re-read in phase 7; it confirms the server is a
+  local stdio process with a dynamic tool list and a `studio_id`
+  argument on every real tool call.
+- TUI by eye on a real desktop for the RT-03 spoof shapes and
+  the new Session tab running-call line; checks so far are unit
+  tests and pty scrapes.
 - Everything still open from phase 5: updater end to end on
-  Windows (swap, rollback, breakaway, `.old` cleanup is partial
-  in RT-17), live GitHub release check from a user machine,
-  saved log under a real tunnel session, cloudflared install on
-  Windows, and console mode having no saved log or update popups
-  (deliberate; owner to confirm it still reads right).
-- Redirect behaviour of the GitHub asset downloads (ureq
-  defaults) was not exercised against the live service in
-  phase 6; RT-13 is parse-level.
+  Windows (swap, rollback, breakaway, `.old` cleanup), live
+  GitHub release check from a user machine, saved log under a
+  real tunnel session, and console mode having no saved log or
+  update popups (deliberate; owner to confirm it still reads
+  right).
 
 ## Review follow up
 
-None pending besides phase 7 itself. The phase 5 release workflow
-test remains as recorded there: tag `v0.1.0-test.1` was tested
-and deleted, no real version tag exists, and the owner decides
-the first real version and tag.
+None pending besides the untested list above. The phase 5
+release workflow test remains as recorded there: tag
+`v0.1.0-test.1` was tested and deleted, no real version tag
+exists, and the owner decides the first real version and tag.
 
 ## Next step
 
-Wait for the owner. Phase 7 starts only on the owner's say-so.
-Exact first steps when it does: read `agents/redteam.md`,
-decide RT-01 (gate the test env vars out of release builds, or
-record an explicit decision to keep them), then fix in the order
-RT-01, RT-02, RT-03, RT-04, RT-05, re-running the reproductions
-in the report after each fix. Before any real release, the
-owner should also decide the first version number and push the
-real tag, as recorded in phase 5.
+Wait for the owner. Phase 8 starts only on the owner's say-so.
+Before any real release, the owner should decide the first
+version number and push the real tag, as recorded in phase 5,
+and give the phase 7 behaviours (RT-04 reconnect release, RT-08
+install) one pass on a Windows desktop with real Studio.

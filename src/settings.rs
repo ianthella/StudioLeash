@@ -146,18 +146,11 @@ impl SettingsStore {
     }
 }
 
-/// Write `text` to `path` through a temp file, so a crash mid-write
-/// leaves the old file in place.
+/// Write `text` to `path` through a fresh staging file, so a crash
+/// mid-write leaves the old file in place and a planted symlink at a
+/// predictable temp name is never written through (RT-14).
 pub fn save_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        err.to_string()
-    })
+    crate::permissions::write_atomic_bytes(path, text.as_bytes())
 }
 
 #[cfg(test)]

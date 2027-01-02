@@ -700,7 +700,7 @@ fn studio_down_keeps_serving_and_says_retry() {
     assert_eq!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
     let text = result_text(&echoed);
     assert!(text.contains("Enable Studio as MCP server"), "{text}");
-    assert!(text.contains("Retry"), "{text}");
+    assert!(text.contains("Reconnect Studio"), "{text}");
     assert!(!text.to_lowercase().contains("restart"), "{text}");
 
     let address = server.address();
@@ -717,7 +717,7 @@ fn studio_down_keeps_serving_and_says_retry() {
         .as_str()
         .expect("tools/list error message");
     assert!(message.contains("Enable Studio as MCP server"), "{message}");
-    assert!(message.contains("Retry"), "{message}");
+    assert!(message.contains("Reconnect Studio"), "{message}");
 
     assert!(
         server.child.try_wait().expect("try_wait").is_none(),
@@ -725,26 +725,153 @@ fn studio_down_keeps_serving_and_says_retry() {
     );
 }
 
+/// Pump any pending console lines into the seen window and search it
+/// from the start. For lines whose order against other waits does
+/// not matter (the RT-04 and RT-05 late records race the kick lines).
+fn wait_seen_contains(server: &RunningServer, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let next = {
+            let receiver = server.stdout_lines.lock().expect("stdout lock");
+            receiver.try_recv().ok()
+        };
+        if let Some(line) = next {
+            let mut seen = server.seen.lock().expect("seen lock");
+            if seen.len() >= MAX_SEEN_LINES {
+                seen.remove(0);
+                let mut cursor = server.seen_cursor.lock().expect("cursor lock");
+                *cursor = cursor.saturating_sub(1);
+            }
+            seen.push(line);
+            continue;
+        }
+        {
+            let seen = server.seen.lock().expect("seen lock");
+            // Latest match wins: an early line can carry the same
+            // words (the startup invite repeats the join key).
+            if let Some(line) = seen.iter().rev().find(|line| line.contains(needle)) {
+                return line.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "console never showed {needle:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn hung_tool_call_times_out_and_frees_the_gate() {
+fn hung_tool_call_times_out_and_holds_the_gate_until_reconnect() {
+    // RT-04: a timeout answers at once, but the one-call gate stays
+    // held until Studio actually answers, so no later call overlaps
+    // the timed-out one inside Studio. Reconnecting Studio closes
+    // the old connection, the background call fails, and the gate
+    // frees. Before the fix the timeout dropped the permit and the
+    // next call ran beside the first.
     let server = spawn_server_with_rules_allowed("timeout", &["--tool-timeout-secs", "2"]);
     register_and_accept(&server, "timeout-agent");
     initialize(&server, None);
     wait_for_tools(&server);
 
     // The sleep tool runs for 6 seconds upstream, but the bridge
-    // timeout is 2 seconds in this test. The call must fail with a
-    // clear timeout error instead of holding the gate forever.
+    // timeout is 2 seconds in this test.
     let slept = call(&server, 3, "sleep", json!({"ms": 6000}));
     assert_eq!(slept["result"]["isError"], Value::Bool(true), "{slept}");
     let text = result_text(&slept);
     assert!(text.contains("did not answer within 2 seconds"), "{text}");
-    assert!(text.contains("Retry"), "{text}");
+    assert!(text.contains("Reconnect Studio"), "{text}");
+    assert!(text.contains("one-call gate held"), "{text}");
 
-    // The gate is free again, so the next call goes through.
-    let echoed = call(&server, 4, "echo", json!({"text": "after timeout"}));
+    // The gate is still held by the call Studio is running: the next
+    // call is rejected as busy, not sent beside it.
+    let busy = call(&server, 4, "echo", json!({"text": "too soon"}));
+    assert_eq!(busy["result"]["isError"], Value::Bool(true), "{busy}");
+    assert!(
+        result_text(&busy).contains("busy"),
+        "gate must stay held after a timeout: {busy}"
+    );
+
+    // Reconnect Studio: the old connection closes, the background
+    // call ends, its late record says so, and the gate frees.
+    console_command(&server, "reconnect");
+    wait_for_line(&server, "Reconnecting Studio");
+    wait_seen_contains(&server, "timed-out call finished in Studio");
+    wait_for_tools(&server);
+    let echoed = call(&server, 5, "echo", json!({"text": "after timeout"}));
     assert_ne!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
     assert_eq!(result_text(&echoed), "after timeout");
+}
+
+#[test]
+fn kick_during_a_running_call_sends_no_result_and_keeps_the_gate() {
+    // RT-05: a running call cannot be undone, but its result must not
+    // be sent to the kicked agent, and it stays visible as still
+    // running (its late record, and the gate it still holds). Before
+    // the fix the kicked agent received the full Studio result.
+    let mut server = spawn_server("kick-running");
+    register_and_accept(&server, "first-agent");
+    initialize(&server, None);
+    wait_for_tools(&server);
+
+    let first_address = server.address();
+    let first_token = server.session_token();
+    let (tx, rx) = mpsc::channel::<HttpResponse>();
+    std::thread::spawn(move || {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {"name": "sleep", "arguments": {"ms": 4000}}
+        });
+        let response = post(&first_address, Some(&first_token), None, true, &payload);
+        let _ = tx.send(response);
+    });
+
+    // Let the call get into Studio, then kick the agent.
+    std::thread::sleep(Duration::from_millis(700));
+    console_command(&server, "kick");
+
+    let kicked_reply = receive_reply(&rx, Duration::from_secs(10), "kicked call reply");
+    assert_eq!(kicked_reply.status, 200, "{}", kicked_reply.body);
+    let kicked_value: Value = serde_json::from_str(&kicked_reply.body).expect("kicked reply json");
+    assert_eq!(
+        kicked_value["result"]["isError"],
+        Value::Bool(true),
+        "{kicked_value}"
+    );
+    let text = result_text(&kicked_value);
+    assert!(text.contains("kicked"), "{text}");
+    assert!(
+        !text.contains("slept 4000ms"),
+        "the kicked agent must not get the Studio result: {text}"
+    );
+
+    // The kicked call shows as still running in the log record.
+    wait_seen_contains(&server, "kicked while running");
+
+    // A new agent registers with the rotated join key. Its call is
+    // still rejected as busy: the kicked call still holds the gate
+    // until Studio answers it.
+    let join_line = wait_seen_contains(&server, "Join key: ");
+    let new_join = join_line
+        .strip_prefix("Join key: ")
+        .expect("join key line")
+        .trim()
+        .to_owned();
+    server.join_key = new_join;
+    register_and_accept(&server, "second-agent");
+    initialize(&server, None);
+    let busy = call(&server, 21, "echo", json!({"text": "too soon"}));
+    assert_eq!(busy["result"]["isError"], Value::Bool(true), "{busy}");
+    assert!(
+        result_text(&busy).contains("busy"),
+        "the kicked call must keep holding the gate: {busy}"
+    );
+
+    // When Studio answers the kicked call, its late record says the
+    // result was not sent, and the gate is free for the new agent.
+    wait_seen_contains(&server, "kicked call finished in Studio");
+    let echoed = call(&server, 22, "echo", json!({"text": "after kick"}));
+    assert_ne!(echoed["result"]["isError"], Value::Bool(true), "{echoed}");
+    assert_eq!(result_text(&echoed), "after kick");
 }
 
 #[test]
