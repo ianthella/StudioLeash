@@ -861,3 +861,7 @@ rest.
   exited at once. The roughly 10 s floor matches two sequential
   5 s `finish_task` waits in `run_console`, one of them the
   approval echo task, which has no shutdown exit of its own.
+- CI for the phase 6 commits: run 53285415464 on `1d8a73a` passed
+  on windows-latest (fmt, clippy, tests, release build), which is
+  the first compile and test of the `launch_new` console change.
+  It has not been run by hand on a Windows desktop.
