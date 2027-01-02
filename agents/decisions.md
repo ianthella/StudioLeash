@@ -745,3 +745,119 @@ The owner reviewed phase 4 and asked for five fixes. All five are in.
 - Cleanup: the release was deleted (HTTP 204), and the tag was deleted on
   the remote and locally. Both now return 404. No real version tag exists.
   The owner decides when the first real tag is pushed.
+
+## Phase 6: red team
+
+Findings live in `agents/redteam.md` (RT-01 to RT-18), written up
+with severity, reproduction, and impact. No fixes were made this
+phase except the instructed `launch_new` change below. Fixing is
+phase 7, in the order RT-01, RT-02, RT-03, RT-04, RT-05, then the
+rest.
+
+### Method decisions
+
+- Tested only a local Linux debug build (plus one local release
+  build, see RT-01) against `fake_studio_mcp` and fake `cloudflared`
+  scripts. No real Roblox Studio, no real tunnel, no Windows
+  machine. Windows-only code is code-read only this phase.
+- Read the Roblox Studio MCP docs page in full and fetched the rmcp
+  repository page before drawing protocol conclusions, per
+  `AGENTS.md`. The docs confirm Studio MCP is a local stdio server
+  with a dynamic tool list, and that real tool calls carry a
+  `studio_id` argument. Our fake ignores `studio_id`; bridge
+  passthrough of arguments is unchanged by that.
+- Test groups: auth and admission, lookalike names and protocol
+  oddities, body sizes and admission abuse, approval display and
+  kick paths, env vars and planted files, cloudflared discovery,
+  hostile fake Studio, TUI under a pty with a fake tunnel, routing
+  matrix, shutdown and child survival. Two early Accept/Content-Type
+  cases were flawed (the harness helper always sent a default
+  `Accept`, so one case sent duplicates and the other never reached
+  the Content-Type check). They were rerun with raw single-header
+  requests and only the rerun results are reported.
+
+### The one fix made
+
+- `launch_new` (`src/updater.rs`) now starts the updated exe with
+  `CREATE_NEW_CONSOLE`, combined with `CREATE_BREAKAWAY_FROM_JOB`
+  first and alone as fallback. The owner instructed this before the
+  red team started: the updated exe previously shared the old
+  console and died when it closed. The code is Windows-only and
+  cannot compile on the Linux sandbox; CI on windows-latest is the
+  verification. The plain-spawn fallback for non-Windows is
+  unchanged.
+
+### Judgement calls recorded with the findings
+
+- RT-01 is rated High (local process required) because
+  `STUDIOLEASH_INSTANCE_NAME` has no debug-only gate and was
+  confirmed working in a locally built release binary: a second
+  instance runs alongside the first. `STUDIOLEASH_DATA_DIR` is the
+  same pattern. Both exist for parallel tests. Phase 7 should gate
+  them out of release builds or otherwise take the decision
+  explicitly; this phase only records that they ship.
+- RT-04 (timeout frees the one-call gate) is rated on effect, not
+  intent: the timeout message honestly says the call may still be
+  running, and an existing integration test is named for freeing
+  the gate. Against the master promise ("one tool call at a time,
+  overlapping calls rejected") the overlap inside Studio is real,
+  so it is a finding. Fixing it means deciding what a hung call
+  holds and for how long, which is a phase 7 design call.
+- RT-05 (kick does not stop a running approved call) is the same
+  shape: kick cancels waiting approvals and voids future auth,
+  both confirmed working. It cannot reach into an in-flight
+  upstream call today.
+- RT-02: the saved-log leak is the session key in embedded forms
+  (`x<key>y`, `key=<key>`, quoted JSON) and non-prefixed local
+  URLs. The join key does not leak into the saved log because it
+  is passed as an exact secret; the session key cannot be, as the
+  TUI path does not hold it. That asymmetry is the design gap.
+- RT-03: the bridge runs exactly the request that was approved;
+  the defect is rendering. `arguments_detail_lines` inserts raw
+  strings and keys into a JSON-like frame with no escaping, and
+  the approval shows the sanitized tool name while the raw name
+  executes. Display integrity is the operator's safeguard, so
+  this is Medium even though no bypass exists.
+- RT-11 fails toward Ask in every observed outcome (a sanitized
+  collision cannot land on a plain trusted name, because
+  sanitizing replaces with `?` instead of deleting). It is still
+  a finding because Deny stops working for such tools and one
+  overlong Studio tool name bricks the whole rules file on the
+  next start.
+- RT-13 (updater URL shapes, checksum first-line, missing
+  draft/prerelease fields) is hardening, not a proven exploit:
+  the host is really `github.com` in the accepted odd shapes, and
+  the checksum binds exe to release over TLS. Noted for phase 7
+  alongside RT-08's cloudflared installer, which has no integrity
+  check at all beyond the weak `--version` test.
+
+### Failures and corrections this phase
+
+- The first red-team harness launch raced server startup and
+  crashed reading the join key before it printed. Fixed by waiting
+  for the `Join key:` line. Two script bugs of the same kind (a
+  bad keyword argument, a socket send that broke on huge bodies)
+  were fixed and rerun; no results from the crashed runs are
+  reported.
+- Group H (TUI) could not read back the clipboard invite under
+  Xvfb with an arboard helper, even though the app logged
+  "Invite copied to clipboard". Clipboard-dependent checks from
+  that run with empty key strings were discarded. The follow-up
+  run recovered the join key by scanning the test process's own
+  memory (test setup only, never shipped) and re-ran admission,
+  approval, and saved-log checks for real. RT-18 is therefore
+  code-read only and says so.
+- The release build for the RT-01 check took several minutes on
+  this 2-core sandbox; debug builds needed
+  `CARGO_PROFILE_DEV_DEBUG=0` to link without timing out. Local
+  results: `cargo fmt --all -- --check` clean, clippy
+  `--all-targets -D warnings` clean, 148 unit and 19 integration
+  tests pass, release build succeeds. The system rustc (1.85.1)
+  is below the crate MSRV (1.88); tests used the rustup stable
+  toolchain in `~/.cargo/bin`.
+- Console shutdown behaviour (RT-15) was isolated three ways:
+  SIGINT with the stdin pipe held open did not exit within 70 s;
+  closing stdin after SIGINT exited 0 in about 10 s; SIGTERM
+  exited at once. The roughly 10 s floor matches two sequential
+  5 s `finish_task` waits in `run_console`, one of them the
+  approval echo task, which has no shutdown exit of its own.
