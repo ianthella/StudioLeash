@@ -242,20 +242,28 @@ pub fn cleanup_old(exe: &Path) {
 
 /// Start the new exe and tell it to wait for `wait_pid` to exit. On
 /// Windows the child is created outside the kill-on-close job, so it
-/// is not killed when this process exits. If the job does not allow
-/// breakaway, the child is started plainly instead.
+/// is not killed when this process exits, and in its own console, so
+/// it does not share (and close with) this process's console. If the
+/// job does not allow breakaway, that flag is dropped but the new
+/// console is kept.
 pub fn launch_new(exe: &Path, wait_pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let mut command = std::process::Command::new(exe);
-        command
-            .arg("--update-wait-pid")
-            .arg(wait_pid.to_string())
-            .creation_flags(CREATE_BREAKAWAY_FROM_JOB);
-        if command.spawn().is_ok() {
-            return Ok(());
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        for flags in [
+            CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_CONSOLE,
+            CREATE_NEW_CONSOLE,
+        ] {
+            let mut command = std::process::Command::new(exe);
+            command
+                .arg("--update-wait-pid")
+                .arg(wait_pid.to_string())
+                .creation_flags(flags);
+            if command.spawn().is_ok() {
+                return Ok(());
+            }
         }
     }
     std::process::Command::new(exe)
